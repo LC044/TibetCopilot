@@ -1,0 +1,57 @@
+:root {
+  color-scheme: dark;
+  --bg-obsidian: #090a0f;
+  --bg-panel: #0e131d;
+  --bg-panel-elevated: #141c2b;
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --accent-cyan: #2dd4bf;
+  --accent-blue: #38bdf8;
+  --accent-amber: #fbbf24;
+  --accent-red: #f87171;
+  --accent-emerald: #34d399;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  background: var(--bg-obsidian);
+  color: var(--text-primary);
+  font-family: "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  overflow: hidden;
+}
+
+/* 极简暗色滚动条：不刺眼且清晰可滚 */
+*::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.24);
+  border-radius: 99px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(45, 212, 191, 0.45);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

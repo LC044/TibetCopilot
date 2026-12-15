@@ -1,0 +1,64 @@
+{
+  "Version": 3,
+  "FileReferences": {
+    "Moc": "zhonglicat.moc3",
+    "Textures": [
+      "zhonglicat.2048/texture_00.png"
+    ],
+    "Physics": "zhonglicat.physics3.json",
+    "DisplayInfo": "zhonglicat.cdi3.json",
+    "Expressions": [
+      {
+        "Name": "weixiao",
+        "File": "expressions/weixiao.exp3.json"
+      },
+      {
+        "Name": "yansu",
+        "File": "expressions/yansu.exp3.json"
+      },
+      {
+        "Name": "longjiao",
+        "File": "expressions/longjiao.exp3.json"
+      },
+      {
+        "Name": "cat",
+        "File": "expressions/cat.exp3.json"
+      }
+    ],
+    "Motions": {
+      "Idle": [
+        {
+          "File": "motions/dazhaohu.motion3.json"
+        }
+      ],
+      "TapBody": [
+        {
+          "File": "motions/gongping.motion3.json"
+        },
+        {
+          "File": "motions/shiyanzhifa.motion3.json"
+        },
+        {
+          "File": "motions/dazhaohu.motion3.json"
+        }
+      ]
+    }
+  },
+  "Groups": [
+    {
+      "Target": "Parameter",
+      "Name": "EyeBlink",
+      "Ids": [
+        "ParamEyeLOpen",
+        "ParamEyeROpen"
+      ]
+    },
+    {
+      "Target": "Parameter",
+      "Name": "LipSync",
+      "Ids": [
+        "ParamMouthOpenY"
+      ]
+    }
+  ]
+}

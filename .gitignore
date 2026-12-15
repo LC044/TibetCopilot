@@ -1,0 +1,85 @@
+# ==============================================================================
+# 1. Environment Variables, Secrets & Dynamic Runtime Credentials
+# ==============================================================================
+.env
+.env.*
+!.env.example
+*.local
+llm_routing.json
+*voiceprint*.json
+
+# ==============================================================================
+# 2. TLS Certificates & Private Keys (LAN HTTPS self-signed certs/keys)
+# ==============================================================================
+data/certs/*
+!data/certs/.gitkeep
+*.pem
+*.key
+*.crt
+*.csr
+*.p12
+*.pfx
+
+# ==============================================================================
+# 3. Personal / Internal Planning Docs & AI Coding Agent Rules
+# ==============================================================================
+AGENTS.md
+CLAUDE.md
+docs/
+.agent/
+.agents/
+.claude/
+.cursor/
+.codex/
+
+# ==============================================================================
+# 4. Runtime SQLite Databases & User Trip Media / Journals / Voice Clips
+#    (Clean G318 roadbook DB is auto-built on startup from data/schema.sql + scripts/build_g318_roadbook.py)
+# ==============================================================================
+data/trips/*
+!data/trips/.gitkeep
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# ==============================================================================
+# 5. Large Offline Model Weights (keep frontend bundled browser Silero-VAD ONNX)
+# ==============================================================================
+data/models/*
+!data/models/.gitkeep
+*.onnx
+!frontend/public/lib/**/*.onnx
+*.bin
+*.gguf
+*.pt
+*.pth
+*.safetensors
+*.tar.bz2
+
+# ==============================================================================
+# 6. Python, Frontend Build & IDE Caches
+# ==============================================================================
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+node_modules/
+frontend/dist/
+
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

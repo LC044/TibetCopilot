@@ -1,0 +1,366 @@
+"""
+慢脑 (System 2 · SlowBrain) —— 不说话的 95% 时间里持续运转的后台潜意识环：
+1. 隐式情景记忆与共同梗提炼：对话空闲时扫描未归档轮次，捕捉车主身体体感(头晕/犯困)、饮食吐槽、专属外号/共同梗写入 L1/L3；
+2. L1 有网自动囤粮 (Prefetching)：趁信号良好提前拉取/缓存前方 150km 县城与垭口的天气和冬季路况要点，进无网峡谷照常读取；
+3. 跨天旅程编年史滚动编译与云端精修：支持 Day N ➔ Day N+1 跨天结算浓缩 ~200 字共同经历摘要，无网本地草拟、有网云端润色。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from typing import Any
+
+import httpx
+from openai import AsyncOpenAI
+
+from ..blackboard import WorldStateBlackboard
+from ..config import Settings
+from ..memory import CapsuleService, MemoryRecallEngine, WorkingMemory
+from ..roadbook import RoadbookRepository
+from .llm_router import LLMRouterManager, _needs_system_proxy, _should_disable_reasoning
+
+NICKNAME_PATTERNS = [
+    re.compile(r"(?:管|叫|给)?(?:这台|咱这|我们的|这辆)?(?:车|旅行者|捷途)[^\n，。！？]{0,6}(?:叫|起名|外号)[“\"『']?([\u4e00-\u9fffA-Za-z0-9]{2,8})[”\"』']?"),
+    re.compile(r"以后(?:咱|我们)?就叫它[“\"『']?([\u4e00-\u9fffA-Za-z0-9]{2,8})[”\"』']?"),
+]
+
+PREF_PATTERNS = [
+    (re.compile(r"(我喜欢|我爱听|我偏爱|我爱喝|我习惯)([^\n。！？]{2,26})"), "user_preference"),
+    (re.compile(r"(我不喜欢|别跟我讲|我讨厌)([^\n。！？]{2,26})"), "user_preference"),
+]
+
+IMPLICIT_EPISODE_KEYWORDS = (
+    "头疼",
+    "头晕",
+    "头胀",
+    "太阳穴",
+    "缺氧",
+    "手指麻",
+    "堵车",
+    "太咸",
+    "真香",
+    "好吃",
+    "睡得好",
+    "没睡好",
+    "封路",
+    "下雪了",
+)
+
+
+class SlowBrain:
+    def __init__(
+        self,
+        cfg: Settings,
+        blackboard: WorldStateBlackboard,
+        roadbook: RoadbookRepository,
+        working_memory: WorkingMemory,
+        capsule_service: CapsuleService,
+        recall_engine: MemoryRecallEngine,
+        resolve_local_model: Any,
+        llm_router: LLMRouterManager | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.blackboard = blackboard
+        self.roadbook = roadbook
+        self.working_memory = working_memory
+        self.capsule_service = capsule_service
+        self.recall_engine = recall_engine
+        self._resolve_local_model = resolve_local_model
+        self.llm_router = llm_router or LLMRouterManager(cfg)
+
+        self._running = False
+        self._task: asyncio.Task[None] | None = None
+        self._last_prefetch_mono: float = 0.0
+        self._last_prefetch_section: str = ""
+
+    async def start(self) -> None:
+        # 启动时先做一次历史未结算编年史检查与首轮前方路况预囤
+        await self.compile_pending_chronicles()
+        await self.prefetch_ahead_intel(force=True)
+        self._running = True
+        self._task = asyncio.create_task(self._subconscious_loop())
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task:
+            self._task.cancel()
+
+    async def _subconscious_loop(self) -> None:
+        await asyncio.sleep(8.0)
+        while self._running:
+            try:
+                # 仅在对话空闲 (>= 25 秒无新发言) 时后台静默整理，绝不与快脑抢占本地 GPU/CPU
+                if self.blackboard.silence_min >= 0.4:
+                    await self.consolidate_recent_dialogue()
+                await self.prefetch_ahead_intel(force=False)
+            except Exception:
+                pass
+            await asyncio.sleep(18.0)
+
+    async def consolidate_recent_dialogue(self, use_llm_enhancement: bool = True) -> dict[str, int]:
+        """
+        扫描尚未归档的对话轮次：
+        1. 确定性高可靠规则率先提取车辆外号/共同梗、显式偏好与高反/旅途情景事件（离线 0ms 必中）；
+        2. 若有闲置大模型算力，可选补充提炼深层共同梗。
+        """
+        turns = self.working_memory.fetch_unconsolidated_turns(limit=14)
+        if not turns:
+            return {"turns_scanned": 0, "capsules_added": 0, "memories_added": 0}
+
+        capsules_added = 0
+        memories_added = 0
+        user_turns = [t for t in turns if t["role"] == "user" and t["spoken_text"]]
+
+        for ut in user_turns:
+            txt = ut["spoken_text"]
+            day = int(ut["trip_day"])
+
+            # 1. 捕捉给爱车起外号 / 专属共同梗
+            for pat in NICKNAME_PATTERNS:
+                m = pat.search(txt)
+                if m:
+                    nick = m.group(1).strip()
+                    self.recall_engine.upsert_companion_memory(
+                        category="inside_joke",
+                        mem_key="joke_vehicle_nickname",
+                        content=f"车主给这台捷途旅行者起了专属外号叫「{nick}」（原话：{txt[:36]}）",
+                        origin_day=day,
+                    )
+                    memories_added += 1
+
+            # 2. 捕捉车主个人偏好
+            for pat, cat in PREF_PATTERNS:
+                m = pat.search(txt)
+                if m:
+                    phrase = (m.group(1) + m.group(2)).strip()
+                    key = f"pref_{abs(hash(phrase)) % 100000}"
+                    self.recall_engine.upsert_companion_memory(
+                        category=cat,
+                        mem_key=key,
+                        content=f"车主偏好：{phrase}",
+                        origin_day=day,
+                    )
+                    memories_added += 1
+
+            # 3. 捕捉隐式身体高反信号或旅途插曲写入 L1 情景胶囊（排除已作为显式随手记写过的句子）
+            is_explicit_journal = any(k in txt for k in ("记一下", "记一句", "随手记", "记进手账", "打个卡"))
+            if not is_explicit_journal and any(k in txt for k in IMPLICIT_EPISODE_KEYWORDS):
+                nearest_name = (
+                    self.blackboard.nearest_milestone["name"]
+                    if self.blackboard.nearest_milestone
+                    else self.blackboard.current_section
+                )
+                cap = self.capsule_service.create_capsule(
+                    trip_day=day,
+                    source_mode="implicit_chat",
+                    section_name=self.blackboard.current_section,
+                    nearest_milestone=nearest_name,
+                    lat=self.blackboard.lat,
+                    lng=self.blackboard.lng,
+                    altitude_m=self.blackboard.altitude_m,
+                    speed_kmh=self.blackboard.speed_kmh,
+                    user_raw_text=txt,
+                    ai_reflection="慢脑自动捕捉旅途状态细节",
+                )
+                if cap.get("mood_or_health_tag") == "mild_ams":
+                    self.blackboard.driver_mood_hint = "mild_ams"
+                    self.recall_engine.upsert_companion_memory(
+                        category="health_baseline",
+                        mem_key=f"ams_day{day}",
+                        content=f"Day{day}在{nearest_name}({int(self.blackboard.altitude_m)}m)车主曾提及：{txt[:40]}",
+                        origin_day=day,
+                    )
+                capsules_added += 1
+
+        # 4. 可选大模型细粒度记忆抽取（仅当存在多轮闲聊且规则未命中时轻量调用）
+        if use_llm_enhancement and len(user_turns) >= 2 and (capsules_added + memories_added) == 0:
+            extracted = await self._try_llm_memory_extract(turns)
+            for jk in extracted.get("inside_jokes", []):
+                if jk:
+                    self.recall_engine.upsert_companion_memory(
+                        category="inside_joke",
+                        mem_key=f"joke_{abs(hash(jk)) % 100000}",
+                        content=str(jk)[:80],
+                        origin_day=self.blackboard.trip_day,
+                    )
+                    memories_added += 1
+
+        self.working_memory.mark_turns_consolidated([int(t["id"]) for t in turns])
+        return {
+            "turns_scanned": len(turns),
+            "capsules_added": capsules_added,
+            "memories_added": memories_added,
+        }
+
+    async def _complete_background_task(
+        self,
+        prompt: str,
+        temperature: float = 0.3,
+        max_tokens: int = 200,
+    ) -> tuple[str, bool]:
+        """
+        按 `background` (慢脑后台省钱槽) 路由执行低频异步生成：
+        - 默认 `local_only` 直接调用本地免费模型（0 云端费用）；
+        - 若用户配置了免费/低价云端 Flash 模型或复用主模型，则优先走该云端槽，失败无缝降级本地。
+        """
+        cloud_ep = self.llm_router.resolve_cloud_endpoint("background", network_tier=self.blackboard.network_tier)
+        if cloud_ep is not None:
+            try:
+                async with httpx.AsyncClient(trust_env=_needs_system_proxy(cloud_ep.base_url), timeout=cloud_ep.timeout_sec) as hc:
+                    client = AsyncOpenAI(
+                        api_key=cloud_ep.api_key,
+                        base_url=cloud_ep.base_url,
+                        http_client=hc,
+                        max_retries=0,
+                    )
+                    c_kwargs: dict[str, Any] = {
+                        "model": cloud_ep.model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": temperature,
+                        "max_tokens": max_tokens,
+                    }
+                    if _should_disable_reasoning(cloud_ep.model):
+                        c_kwargs["reasoning_effort"] = "none"
+                    r = await client.chat.completions.create(**c_kwargs)
+                    txt = (r.choices[0].message.content or "").strip()
+                    if txt:
+                        return (txt, not cloud_ep.is_local)
+            except Exception:
+                pass
+
+        try:
+            loc_model = await self._resolve_local_model()
+            loc_ep = self.llm_router.resolve_local_endpoint("background", resolved_local_model=loc_model)
+            async with httpx.AsyncClient(trust_env=False, timeout=6.5) as hc:
+                client = AsyncOpenAI(
+                    api_key=loc_ep.api_key,
+                    base_url=loc_ep.base_url,
+                    http_client=hc,
+                    max_retries=0,
+                )
+                kwargs: dict[str, Any] = {
+                    "model=loc_ep.model": loc_ep.model,
+                }
+                kwargs = {
+                    "model": loc_ep.model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                }
+                if "qwen3" in loc_ep.model.lower():
+                    kwargs["reasoning_effort"] = "none"
+                resp = await client.chat.completions.create(**kwargs)
+                return ((resp.choices[0].message.content or "").strip(), False)
+        except Exception:
+            return ("", False)
+
+    async def _try_llm_memory_extract(self, turns: list[dict[str, Any]]) -> dict[str, Any]:
+        transcript = "\n".join(f"{t['role']}: {t['spoken_text']}" for t in turns[-6:])
+        prompt = (
+            "从以下自驾对话中提取是否有值得长期记住的『共同梗/外号』。"
+            "若没有请直接返回 {\"inside_jokes\": []}，若有请返回简短JSON：\n" + transcript
+        )
+        raw, _ = await self._complete_background_task(prompt, temperature=0.2, max_tokens=120)
+        if raw:
+            try:
+                m = re.search(r"\{.*\}", raw, re.DOTALL)
+                if m:
+                    return json.loads(m.group(0))
+            except Exception:
+                pass
+        return {}
+
+    async def compile_day_chronicle(self, target_day: int, allow_llm_polish: bool = True) -> dict[str, Any] | None:
+        """结算并生成指定 Day N 的《跨天旅程编年史》（先确定性归纳保事实，再按后台任务槽模型润色）。"""
+        await self.consolidate_recent_dialogue(use_llm_enhancement=False)
+        draft = self.recall_engine.build_deterministic_day_summary(target_day)
+        if not draft:
+            return None
+
+        if not allow_llm_polish:
+            return draft
+
+        polish_prompt = (
+            f"请将以下川藏线自驾第{target_day}天的事实记录，润色成一段120~170字、以副驾旅伴第一人称（“我们”）视角写成的《Day{target_day}共同记忆摘要》，"
+            "必须保留所有地名、海拔数字、车主原话要点与高反/路况细节，不要编造未发生的事实：\n"
+            f"{draft['summary_text']}"
+        )
+        polished, used_cloud = await self._complete_background_task(polish_prompt, temperature=0.5, max_tokens=240)
+        if len(polished) >= 20:
+            return self.recall_engine.upsert_daily_chronicle(
+                trip_day=target_day,
+                summary_text=polished,
+                route_span=draft.get("route_span", ""),
+                max_altitude_m=draft.get("max_altitude_m", 0),
+                capsule_count=draft.get("capsule_count", 0),
+                refined_by_cloud=used_cloud,
+            )
+
+        return draft
+
+    async def compile_pending_chronicles(self) -> list[dict[str, Any]]:
+        """检查所有 < current_day 的历史天数，自动补齐缺失的编年史。"""
+        existing_days = {int(c["trip_day"]) for c in self.recall_engine.list_chronicles()}
+        compiled: list[dict[str, Any]] = []
+        for d in range(1, self.blackboard.trip_day):
+            if d not in existing_days:
+                res = await self.compile_day_chronicle(d, allow_llm_polish=True)
+                if res:
+                    compiled.append(res)
+        return compiled
+
+    async def prefetch_ahead_intel(self, force: bool = False) -> str:
+        """
+        L1 有网自动囤粮：提前把前方 150km 关键垭口与补给镇的天气/冬季路况缓存到本地 SQLite，
+        确保半小时后驶入 L3 无信号大峡谷时，快脑黑板依然握有前方情报！
+        """
+        now = time.monotonic()
+        if not force:
+            if self.blackboard.network_tier == "L3":
+                cached = self.recall_engine.get_active_prefetch_brief()
+                if cached:
+                    self.blackboard.prefetched_brief = cached
+                return self.blackboard.prefetched_brief
+            if (now - self._last_prefetch_mono) < 600.0 and self.blackboard.current_section == self._last_prefetch_section:
+                return self.blackboard.prefetched_brief
+
+        self._last_prefetch_mono = now
+        self._last_prefetch_section = self.blackboard.current_section
+
+        targets = self.blackboard.ahead_milestones[:2]
+        for t in targets:
+            t_name = t["name"]
+            # 若配置了高德 Web Key 且处于 L1，拉取真实实时天气；否则预编译离线冬季气象与暗冰管制摘要入库
+            weather_note = ""
+            if self.blackboard.network_tier == "L1" and self.cfg.amap_web_key and not self.cfg.amap_web_key.startswith("your-"):
+                try:
+                    t_lat = float(t.get("lat", self.blackboard.lat))
+                    t_lng = float(t.get("lng", self.blackboard.lng))
+                    res = await self.roadbook.query_amap_weather_or_poi("weather", t_name, t_lat, t_lng)
+                    lv = res.get("weather_live") or ((res.get("data") or {}).get("lives") or [None])[0]
+                    if lv:
+                        weather_note = f"高德实况:{lv.get('city','')}{lv.get('weather','晴')} {lv.get('temperature','-5')}°C {lv.get('winddirection','')}风{lv.get('windpower','')}级"
+                except Exception:
+                    weather_note = ""
+
+            if not weather_note:
+                alt = int(t.get("altitude_m", 3800))
+                est_temp = round(6 - (alt / 1000.0) * 5.2)
+                risk_cn = {"extreme": "极高暗冰需备防滑链", "high": "背阴路面结冰", "medium": "垭口横风", "low": "干冷通畅"}.get(
+                    t.get("winter_ice_risk", "low"), "通畅"
+                )
+                weather_note = f"1月预估{est_temp}°C，{risk_cn}"
+
+            self.recall_engine.set_prefetch_cache(
+                cache_key=f"ahead_{t_name}",
+                target_name=f"{t_name}({t['direct_dist_km']}km)",
+                payload_text=weather_note,
+                ttl_minutes=240,
+            )
+
+        brief = self.recall_engine.get_active_prefetch_brief()
+        self.blackboard.prefetched_brief = brief
+        return brief

@@ -1,0 +1,68 @@
+{
+  "Version": 3,
+  "FileReferences": {
+    "Moc": "gongzi.moc3",
+    "Textures": [
+      "gongzi.4096/texture_00.png"
+    ],
+    "Physics": "gongzi.physics3.json",
+    "DisplayInfo": "gongzi.cdi3.json",
+    "Expressions": [
+      {
+        "Name": "hu",
+        "File": "expressions/hu.exp3.json"
+      },
+      {
+        "Name": "shiluo",
+        "File": "expressions/shiluo.exp3.json"
+      },
+      {
+        "Name": "star_eyes",
+        "File": "expressions/star_eyes.exp3.json"
+      },
+      {
+        "Name": "xiao",
+        "File": "expressions/xiao.exp3.json"
+      },
+      {
+        "Name": "xingfen",
+        "File": "expressions/xingfen.exp3.json"
+      }
+    ],
+    "Motions": {
+      "Idle": [
+        {
+          "File": "motions/mtn_01.motion3.json"
+        }
+      ],
+      "TapBody": [
+        {
+          "File": "motions/mtn_01.motion3.json"
+        },
+        {
+          "File": "motions/mtn_02.motion3.json"
+        },
+        {
+          "File": "motions/mtn_03.motion3.json"
+        }
+      ]
+    }
+  },
+  "Groups": [
+    {
+      "Target": "Parameter",
+      "Name": "EyeBlink",
+      "Ids": [
+        "ParamEyeLOpen",
+        "ParamEyeROpen"
+      ]
+    },
+    {
+      "Target": "Parameter",
+      "Name": "LipSync",
+      "Ids": [
+        "ParamMouthOpenY"
+      ]
+    }
+  ]
+}
