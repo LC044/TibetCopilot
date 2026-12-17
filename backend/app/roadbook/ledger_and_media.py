@@ -721,14 +721,7 @@ class TimelapseReelAndImportService:
                 stderr=subprocess.PIPE,
                 creationflags=creationflags,
             )
-            assert proc.stdin is not None
-            try:
-                for jb in rendered_jpegs:
-                    proc.stdin.write(jb)
-                proc.stdin.close()
-            except Exception:
-                pass
-            _, err_bytes = proc.communicate(timeout=90)
+            _, err_bytes = proc.communicate(input=b"".join(rendered_jpegs), timeout=90)
             if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size < 256:
                 raise RuntimeError(f"ffmpeg_failed:{err_bytes.decode('utf-8', errors='ignore')[:200]}")
         else:
