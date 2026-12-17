@@ -32,7 +32,8 @@ jobs:
 
       - name: Install system runtime libraries
         run: |
-          sudo apt-get update
+          sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/*microsoft* || true
+          sudo apt-get update || true
           sudo apt-get install -y --no-install-recommends \
             ffmpeg \
             fonts-wqy-microhei \
