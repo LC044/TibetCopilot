@@ -136,6 +136,23 @@ class LLMTestRequest(BaseModel):
     slot: str = "chat"
     draft_slot: dict[str, Any] | None = None
     draft_slots: dict[str, Any] | None = None
+    draft_connections: list[dict[str, Any]] | None = None
+
+
+class LLMConnectionQueryRequest(BaseModel):
+    conn_id: str = ""
+    draft_conn: dict[str, Any] | None = None
+    model: str = ""
+
+
+class TTSTestRequest(BaseModel):
+    text: str = "你好呀，当前语音合成引擎已就绪，随时准备出发！"
+    draft_tts: dict[str, Any] | None = None
+
+
+class AmapTestRequest(BaseModel):
+    amap_web_key: str = ""
+    city: str = "康定市"
 
 
 class TripCreateRequest(BaseModel):
@@ -353,7 +370,106 @@ class CopilotOrchestrator:
         self._log_counter = 0
 
         self._sync_wakeword_avatar_context()
+        self._load_persisted_engine_settings()
         self._sync_blackboard()
+
+    @property
+    def engine_settings_path(self) -> Path:
+        return settings.trips_dir / "engine_settings.json"
+
+    @staticmethod
+    def _mask_api_secret(raw: str) -> str:
+        s = (raw or "").strip()
+        if not s or s.startswith("your-"):
+            return ""
+        return ("****" + s[-2:]) if len(s) <= 8 else f"{s[:4]}****{s[-4:]}"
+
+    def _load_persisted_engine_settings(self) -> None:
+        p = self.engine_settings_path
+        if not p.is_file():
+            return
+        try:
+            saved = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                return
+            if isinstance(saved.get("asr"), dict):
+                self.asr_vad.apply_engine_settings(saved["asr"])
+            if isinstance(saved.get("tts"), dict):
+                self.tts.apply_engine_settings(saved["tts"])
+            ext = saved.get("external_apis")
+            if isinstance(ext, dict) and "amap_web_key" in ext:
+                k = str(ext.get("amap_web_key") or "").strip()
+                settings.amap_web_key = k
+                self.trip_manager.amap_key = k
+                self.roadbook.amap_key = k
+        except Exception:
+            pass
+
+    def _save_persisted_engine_settings(self) -> None:
+        payload = {
+            "asr": {
+                "preferred_precision": self.asr_vad.preferred_asr_precision,
+                "preferred_vad_engine": self.asr_vad.preferred_vad_engine,
+                "enable_gtcrn_denoiser": self.asr_vad.enable_gtcrn_denoiser,
+                "enable_echo_shield": self.asr_vad.enable_echo_shield,
+            },
+            "tts": {
+                "preferred_engine": self.tts.preferred_engine,
+                "preferred_offline_model": self.tts.preferred_offline_model,
+                "voice_preset": self.tts.voice_preset,
+                "edge_timeout_sec": self.tts.edge_timeout_sec,
+                "custom_remote_tts_url": self.tts.custom_remote_tts_url,
+                "volc_appid": self.tts.volc_appid,
+                "volc_access_token": self.tts.volc_access_token,
+                "volc_cluster": self.tts.volc_cluster,
+                "volc_voice_type": self.tts.volc_voice_type,
+            },
+            "external_apis": {
+                "amap_web_key": settings.amap_web_key,
+            },
+        }
+        try:
+            self.engine_settings_path.parent.mkdir(parents=True, exist_ok=True)
+            self.engine_settings_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def get_engines_public_dict(self) -> dict[str, Any]:
+        amap_k = (settings.amap_web_key or "").strip()
+        has_amap = bool(amap_k and not amap_k.startswith("your-"))
+        return {
+            "asr": self.asr_vad.get_engine_config_dict(),
+            "tts": self.tts.get_engine_config_dict(),
+            "external_apis": {
+                "has_amap_key": has_amap,
+                "amap_key_masked": self._mask_api_secret(amap_k),
+            },
+        }
+
+    def update_engines_from_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            return self.get_engines_public_dict()
+        if isinstance(payload.get("asr"), dict):
+            self.asr_vad.apply_engine_settings(payload["asr"])
+        if isinstance(payload.get("tts"), dict):
+            self.tts.apply_engine_settings(payload["tts"])
+        ext = payload.get("external_apis")
+        if isinstance(ext, dict):
+            if ext.get("clear_amap_key") is True:
+                settings.amap_web_key = ""
+                self.trip_manager.amap_key = ""
+                self.roadbook.amap_key = ""
+            elif "amap_web_key" in ext:
+                new_k = str(ext.get("amap_web_key") or "").strip()
+                if new_k and "****" not in new_k:
+                    settings.amap_web_key = new_k
+                    self.trip_manager.amap_key = new_k
+                    self.roadbook.amap_key = new_k
+        self._save_persisted_engine_settings()
+        return self.get_engines_public_dict()
 
     async def startup(self) -> None:
         if self._started:
@@ -1775,6 +1891,8 @@ async def post_llm_routing_config(request: Request) -> dict[str, Any]:
     if not orchestrator.llm_router.has_any_cloud_task_configured():
         orchestrator.fast_brain.network_tier = "L1" if orchestrator.fast_brain.ollama_ready else "L3"
         orchestrator.fast_brain.last_rtt_ms = 12 if orchestrator.fast_brain.ollama_ready else 9999
+    else:
+        await orchestrator.fast_brain.probe_network_once()
     hud_state = orchestrator.build_hud_state()
     await orchestrator.broadcast(hud_state)
     return {
@@ -1792,7 +1910,184 @@ async def post_llm_test_connectivity(req: LLMTestRequest) -> dict[str, Any]:
         draft_slot=req.draft_slot,
         resolved_local_model=resolved_local,
         draft_slots=req.draft_slots,
+        draft_connections=req.draft_connections,
     )
+
+
+@app.post("/api/llm/connections")
+async def post_upsert_llm_connection(request: Request) -> dict[str, Any]:
+    if request.url.port:
+        orchestrator._active_http_port = int(request.url.port)
+    payload = await request.json()
+    saved_conn = orchestrator.llm_router.upsert_connection(payload if isinstance(payload, dict) else {})
+    await orchestrator.fast_brain.ensure_local_ollama()
+    if orchestrator.llm_router.has_any_cloud_task_configured():
+        await orchestrator.fast_brain.probe_network_once()
+    hud_state = orchestrator.build_hud_state()
+    await orchestrator.broadcast(hud_state)
+    return {
+        "ok": True,
+        "connection": saved_conn,
+        **orchestrator.llm_router.to_public_dict(orchestrator.fast_brain.installed_local_models),
+        "preflight": hud_state["preflight"],
+    }
+
+
+@app.delete("/api/llm/connections/{conn_id}")
+async def delete_llm_connection(conn_id: str, request: Request) -> dict[str, Any]:
+    if request.url.port:
+        orchestrator._active_http_port = int(request.url.port)
+    removed = orchestrator.llm_router.delete_connection(conn_id)
+    await orchestrator.fast_brain.ensure_local_ollama()
+    hud_state = orchestrator.build_hud_state()
+    await orchestrator.broadcast(hud_state)
+    return {
+        "ok": removed,
+        **orchestrator.llm_router.to_public_dict(orchestrator.fast_brain.installed_local_models),
+        "preflight": hud_state["preflight"],
+    }
+
+
+@app.post("/api/llm/connections/models")
+async def post_fetch_llm_connection_models(req: LLMConnectionQueryRequest) -> dict[str, Any]:
+    res = await orchestrator.llm_router.fetch_connection_models(conn_id=req.conn_id, draft_conn=req.draft_conn)
+    return {
+        **res,
+        "connections": orchestrator.llm_router.to_public_dict(orchestrator.fast_brain.installed_local_models)["connections"],
+    }
+
+
+@app.post("/api/llm/connections/test")
+async def post_test_llm_connection(req: LLMConnectionQueryRequest) -> dict[str, Any]:
+    return await orchestrator.llm_router.test_connection(
+        conn_id=req.conn_id,
+        draft_conn=req.draft_conn,
+        model_override=req.model,
+    )
+
+
+@app.get("/api/engines/config")
+async def get_engines_config() -> dict[str, Any]:
+    return {"ok": True, **orchestrator.get_engines_public_dict()}
+
+
+@app.post("/api/engines/config")
+async def post_engines_config(request: Request) -> dict[str, Any]:
+    if request.url.port:
+        orchestrator._active_http_port = int(request.url.port)
+    payload = await request.json()
+    updated = await asyncio.to_thread(
+        orchestrator.update_engines_from_payload,
+        payload if isinstance(payload, dict) else {},
+    )
+    hud_state = orchestrator.build_hud_state()
+    await orchestrator.broadcast(hud_state)
+    return {
+        "ok": True,
+        **updated,
+        "preflight": hud_state["preflight"],
+    }
+
+
+@app.post("/api/engines/tts/test")
+async def post_test_tts_engine(req: TTSTestRequest) -> dict[str, Any]:
+    import time as _time
+
+    draft = req.draft_tts if isinstance(req.draft_tts, dict) else {}
+    req_off_model = str(draft.get("preferred_offline_model") or orchestrator.tts.preferred_offline_model)
+    reuse_loaded_offline = req_off_model == orchestrator.tts.preferred_offline_model
+    temp_tts = TTSRouter(
+        volc_appid=str(draft.get("volc_appid") if draft.get("volc_appid") is not None else orchestrator.tts.volc_appid),
+        volc_access_token=(
+            ""
+            if draft.get("clear_volc_token") is True
+            else (
+                str(draft["volc_access_token"]).strip()
+                if (draft.get("volc_access_token") and "****" not in str(draft.get("volc_access_token")))
+                else orchestrator.tts.volc_access_token
+            )
+        ),
+        volc_cluster=str(draft.get("volc_cluster") or orchestrator.tts.volc_cluster),
+        volc_voice_type=str(draft.get("volc_voice_type") or orchestrator.tts.volc_voice_type),
+        custom_remote_tts_url=str(
+            draft.get("custom_remote_tts_url")
+            if draft.get("custom_remote_tts_url") is not None
+            else orchestrator.tts.custom_remote_tts_url
+        ),
+        sherpa_tts_dir="" if reuse_loaded_offline else str(orchestrator.tts.sherpa_tts_dir or settings.sherpa_tts_model_dir),
+        voice_preset=str(draft.get("voice_preset") or orchestrator.tts.voice_preset),
+        lexicon_path=settings.tts_lexicon_path,
+    )
+    if reuse_loaded_offline:
+        temp_tts.sherpa_tts_dir = orchestrator.tts.sherpa_tts_dir
+        temp_tts._offline_tts = orchestrator.tts._offline_tts
+        temp_tts._tts_lock = orchestrator.tts._tts_lock
+        temp_tts._is_kokoro = orchestrator.tts._is_kokoro
+        temp_tts.sherpa_tts_ready = orchestrator.tts.sherpa_tts_ready
+        temp_tts.active_offline_model_dir = orchestrator.tts.active_offline_model_dir
+    temp_tts.apply_engine_settings(draft)
+
+    t0 = _time.perf_counter()
+    chunks: list[bytes] = []
+    used_mime = "audio/wav"
+    used_prov = ""
+    try:
+        async for audio_b, mime, prov in temp_tts.synthesize_sentence_stream(req.text, network_tier="L1"):
+            if audio_b:
+                chunks.append(audio_b)
+                used_mime = mime.split(";")[0]
+                used_prov = prov
+                break
+        latency_ms = int((_time.perf_counter() - t0) * 1000)
+        if not chunks:
+            return {"ok": False, "latency_ms": latency_ms, "error": "未生成有效音频，请检查所选语音引擎或下载离线 Kokoro 模型"}
+        return {
+            "ok": True,
+            "latency_ms": latency_ms,
+            "provider": used_prov,
+            "mime": used_mime,
+            "audio_b64": base64.b64encode(chunks[0]).decode("ascii"),
+        }
+    except Exception as exc:
+        latency_ms = int((_time.perf_counter() - t0) * 1000)
+        return {"ok": False, "latency_ms": latency_ms, "error": str(exc)[:120]}
+
+
+@app.post("/api/engines/amap/test")
+async def post_test_amap_key(req: AmapTestRequest) -> dict[str, Any]:
+    import time as _time
+    import httpx as _httpx
+
+    cand_key = req.amap_web_key.strip()
+    if not cand_key or "****" in cand_key:
+        cand_key = (settings.amap_web_key or "").strip()
+    if not cand_key or cand_key.startswith("your-"):
+        return {"ok": False, "error": "请先输入高德开放平台 Web 服务 Key"}
+
+    t0 = _time.perf_counter()
+    try:
+        async with _httpx.AsyncClient(trust_env=False, timeout=6.0) as hc:
+            r = await hc.get(
+                "https://restapi.amap.com/v3/weather/weatherInfo",
+                params={"key": cand_key, "city": req.city or "513301", "extensions": "base"},
+            )
+            data = r.json()
+        latency_ms = int((_time.perf_counter() - t0) * 1000)
+        if str(data.get("status")) == "1" and data.get("lives"):
+            live = data["lives"][0]
+            return {
+                "ok": True,
+                "latency_ms": latency_ms,
+                "summary": f"{live.get('city','康定')} {live.get('weather','')} {live.get('temperature','')}°C",
+            }
+        return {
+            "ok": False,
+            "latency_ms": latency_ms,
+            "error": f"高德返回：{data.get('info') or 'Key 无效或类型非 Web 服务'}",
+        }
+    except Exception as exc:
+        latency_ms = int((_time.perf_counter() - t0) * 1000)
+        return {"ok": False, "latency_ms": latency_ms, "error": str(exc)[:96]}
 
 
 @app.post("/api/diagnostics/announce")

@@ -108,6 +108,10 @@ class TTSRouter:
 
         self._offline_tts: Any = None
         self._is_kokoro: bool = False
+        self.active_offline_model_dir: str = ""
+        self.preferred_engine: str = "auto"  # auto | local_offline | edge_neural | volc_bigtts | remote_cosyvoice
+        self.preferred_offline_model: str = "auto"  # auto | kokoro-multi-lang-v1_0 | vits-melo-tts-zh_en | ...
+        self.edge_timeout_sec: float = 1.35
         self.sherpa_tts_ready = False
         self.cosyvoice_ready = False
         self._cosy_proc: subprocess.Popen[Any] | None = None
@@ -146,10 +150,14 @@ class TTSRouter:
         )
 
     def _resolve_best_offline_dir(self) -> Path | None:
-        """即使旧版 .env 指向 vits-melo-tts-zh_en，只要检测到同目录已下载更拟真的 Kokoro 模型即自动优先升级！"""
+        """支持按设置显式指定离线 TTS 模型目录，或自动优先升级至 Kokoro 模型！"""
         if not self.sherpa_tts_dir:
             return None
         parent = self.sherpa_tts_dir.parent
+        if self.preferred_offline_model and self.preferred_offline_model != "auto":
+            explicit = parent / self.preferred_offline_model
+            if (explicit / "model.onnx").exists():
+                return explicit
         for candidate_name in ("kokoro-multi-lang-v1_1", "kokoro-multi-lang-v1_0"):
             cand = parent / candidate_name
             if (cand / "model.onnx").exists() and (cand / "voices.bin").exists():
@@ -157,6 +165,110 @@ class TTSRouter:
         if self.sherpa_tts_dir.exists():
             return self.sherpa_tts_dir
         return None
+
+    def list_installed_offline_models(self) -> list[dict[str, Any]]:
+        if not self.sherpa_tts_dir or not self.sherpa_tts_dir.parent.exists():
+            return []
+        parent = self.sherpa_tts_dir.parent
+        items: list[dict[str, Any]] = []
+        for child in sorted(parent.iterdir()):
+            if not child.is_dir():
+                continue
+            if not (child / "model.onnx").is_file() or not (child / "tokens.txt").is_file():
+                continue
+            # 排除 ASR / KWS 目录
+            low = child.name.lower()
+            if "sense-voice" in low or "kws" in low or "asr" in low or "whisper" in low:
+                continue
+            is_k = (child / "voices.bin").is_file()
+            items.append(
+                {
+                    "id": child.name,
+                    "label": f"{child.name} ({'Kokoro 多音色神经语音' if is_k else 'VITS/Melo 离线语音'})",
+                    "kind": "kokoro" if is_k else "vits",
+                }
+            )
+        return items
+
+    def get_engine_config_dict(self) -> dict[str, Any]:
+        def _mask(s: str) -> str:
+            v = (s or "").strip()
+            if not v or v.startswith("your-"):
+                return ""
+            return ("****" + v[-2:]) if len(v) <= 8 else f"{v[:4]}****{v[-4:]}"
+
+        return {
+            "preferred_engine": self.preferred_engine,
+            "preferred_offline_model": self.preferred_offline_model,
+            "active_offline_model": self.active_offline_model_dir,
+            "installed_offline_models": self.list_installed_offline_models(),
+            "sherpa_tts_ready": self.sherpa_tts_ready,
+            "is_kokoro": self._is_kokoro,
+            "cosyvoice_ready": self.cosyvoice_ready,
+            "voice_preset": self.voice_preset,
+            "voice_presets": [
+                {"id": k, "label": v["label"], "edge_voice": v["edge_voice"]}
+                for k, v in VOICE_PRESET_MAP.items()
+            ],
+            "edge_timeout_sec": self.edge_timeout_sec,
+            "custom_remote_tts_url": self.custom_remote_tts_url,
+            "volc_appid": self.volc_appid,
+            "volc_has_token": self.volc_configured,
+            "volc_token_masked": _mask(self.volc_access_token),
+            "volc_cluster": self.volc_cluster,
+            "volc_voice_type": self.volc_voice_type,
+        }
+
+    def apply_engine_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if "preferred_engine" in patch and patch["preferred_engine"] in (
+            "auto",
+            "local_offline",
+            "edge_neural",
+            "volc_bigtts",
+            "remote_cosyvoice",
+        ):
+            self.preferred_engine = str(patch["preferred_engine"])
+        if "voice_preset" in patch and patch["voice_preset"] in VOICE_PRESET_MAP:
+            self.voice_preset = str(patch["voice_preset"])
+        if "edge_timeout_sec" in patch and patch["edge_timeout_sec"] is not None:
+            try:
+                self.edge_timeout_sec = round(max(0.5, min(6.0, float(patch["edge_timeout_sec"]))), 2)
+            except Exception:
+                pass
+        if "custom_remote_tts_url" in patch and patch["custom_remote_tts_url"] is not None:
+            self.custom_remote_tts_url = str(patch["custom_remote_tts_url"]).strip()
+        if "volc_appid" in patch and patch["volc_appid"] is not None:
+            self.volc_appid = str(patch["volc_appid"]).strip()
+        if "volc_cluster" in patch and patch["volc_cluster"] is not None:
+            self.volc_cluster = str(patch["volc_cluster"]).strip() or "volcano_tts"
+        if "volc_voice_type" in patch and patch["volc_voice_type"] is not None:
+            self.volc_voice_type = str(patch["volc_voice_type"]).strip() or "zh_female_vv_uranus_bigtts"
+        if patch.get("clear_volc_token") is True:
+            self.volc_access_token = ""
+        elif "volc_access_token" in patch:
+            tok = str(patch.get("volc_access_token") or "").strip()
+            if tok and "****" not in tok:
+                self.volc_access_token = tok
+
+        need_reload_offline = False
+        if "preferred_offline_model" in patch and patch["preferred_offline_model"] is not None:
+            new_m = str(patch["preferred_offline_model"]).strip() or "auto"
+            if new_m != self.preferred_offline_model:
+                self.preferred_offline_model = new_m
+                need_reload_offline = True
+
+        # 重置冷却计时，使新保存的网络/远程引擎立即尝试连接
+        self._edge_cooldown_until = 0.0
+        self._cosy_retry_after_mono = 0.0
+
+        if need_reload_offline:
+            with self._tts_lock:
+                self._offline_tts = None
+                self.sherpa_tts_ready = False
+                self._is_kokoro = False
+                self.active_offline_model_dir = ""
+                self._init_sherpa_tts()
+        return self.get_engine_config_dict()
 
     def _init_sherpa_tts(self) -> None:
         target_dir = self._resolve_best_offline_dir()
@@ -203,6 +315,7 @@ class TTSRouter:
                 self._offline_tts = sherpa_onnx.OfflineTts(cfg)
                 self._is_kokoro = True
                 self.sherpa_tts_ready = True
+                self.active_offline_model_dir = target_dir.name
                 return
 
             # 2. 兼容旧版 MeloTTS 中英混合离线 VITS 模型 (vits-melo-tts-zh_en)
@@ -229,6 +342,7 @@ class TTSRouter:
                 self._offline_tts = sherpa_onnx.OfflineTts(cfg)
                 self._is_kokoro = False
                 self.sherpa_tts_ready = True
+                self.active_offline_model_dir = target_dir.name
         except Exception:
             self.sherpa_tts_ready = False
 
@@ -325,12 +439,22 @@ class TTSRouter:
         # 统一在声学合成前应用专有词与多音字发音词典（如 550W -> 五五零W, 川藏线 -> 川葬线, 新都桥 -> 新督桥），不影响屏幕字幕
         spoken_text = self.lexicon.apply(clean)
         active_preset = voice_override if (voice_override in VOICE_PRESET_MAP) else self.voice_preset
+        pref = self.preferred_engine
 
-        # 1. 本机 GPU (RTX 4090) CosyVoice2-0.5B 超拟真离线流式语音（L1/L2/L3 全网况通用）
+        # 若用户在设置中显式锁定「纯本地离线直出 (local_offline)」，跳过一切远端/云端等待 0ms 直达本地 Kokoro
+        if pref == "local_offline":
+            wav_bytes, provider = await self._synthesize_local_offline(spoken_text, preset=active_preset)
+            if wav_bytes:
+                yield (wav_bytes, "audio/wav", provider)
+            return
+
+        # 1. 本机/局域网独显 CosyVoice2-0.5B 超拟真流式引擎
         is_local_cosy = ("127.0.0.1" in (self.custom_remote_tts_url or self.local_cosyvoice_url)) or (
             "localhost" in (self.custom_remote_tts_url or self.local_cosyvoice_url)
         )
-        if is_local_cosy or network_tier == "L1":
+        if pref in ("auto", "remote_cosyvoice") and (
+            pref == "remote_cosyvoice" or is_local_cosy or network_tier == "L1"
+        ):
             got_cosy = False
             async for audio_b, mime in self._stream_cosyvoice2_chunks(spoken_text, active_preset):
                 got_cosy = True
@@ -339,7 +463,7 @@ class TTSRouter:
                 return
 
         if network_tier == "L1":
-            if self.volc_configured and active_preset != "moss":
+            if pref in ("auto", "volc_bigtts") and self.volc_configured and (pref == "volc_bigtts" or active_preset != "moss"):
                 got_chunk = False
                 try:
                     async for chunk in self._volcano_doubao_ws_stream(spoken_text):
@@ -350,11 +474,12 @@ class TTSRouter:
                 except Exception:
                     pass
 
-            # 免 Key 默认 L1 真人对话神经语音：总耗时 >1.35s 极速熔断 + 300s 自动冷却直走本地 300ms Kokoro，彻底告别跨网超时卡顿！
-            if time.monotonic() >= self._edge_cooldown_until:
+            # 免 Key 默认 L1 真人对话神经语音：按配置超时极速熔断 + 300s 自动冷却直走本地 Kokoro
+            if pref in ("auto", "edge_neural") and time.monotonic() >= self._edge_cooldown_until:
                 try:
                     mp3_bytes = await asyncio.wait_for(
-                        self._synthesize_edge_neural(spoken_text, preset=active_preset), timeout=1.35
+                        self._synthesize_edge_neural(spoken_text, preset=active_preset),
+                        timeout=max(0.5, self.edge_timeout_sec),
                     )
                     if mp3_bytes:
                         yield (mp3_bytes, "audio/mpeg", f"edge_neural_{active_preset}")

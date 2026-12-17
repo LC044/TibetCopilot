@@ -25,12 +25,26 @@ interface SlotTestResult {
   text: string
 }
 
-type SectionId = 'trip' | 'persona' | 'vocab' | 'archive' | 'models' | 'preflight'
+interface LlmConnectionItem {
+  id: string
+  name: string
+  provider_label: string
+  base_url: string
+  default_model: string
+  models: string[]
+  is_local: boolean
+  has_api_key: boolean
+  api_key_masked: string
+  supports_vision: boolean
+  enable_tools: boolean
+}
+
+type SectionId = 'trip' | 'persona' | 'models' | 'engines' | 'vocab' | 'archive' | 'preflight'
 
 const props = defineProps<{
   report: PreflightReport | null
   gpsSource: 'phone_push' | 'usb_serial' | 'mock_g318'
-  initialTab?: 'trip' | 'vocab' | 'models' | 'preflight'
+  initialTab?: 'trip' | 'vocab' | 'models' | 'engines' | 'preflight'
 }>()
 
 const emit = defineEmits<{
@@ -50,9 +64,16 @@ const NAV_ITEMS = computed<
   return [
     { id: 'trip', icon: 'waypoint', title: '旅程与路线', sub: '多档案 · 路线模板 · 离线补给' },
     { id: 'persona', icon: 'book', title: '偏好与攻略', sub: '搭话频率 · 路书知识库' },
+    {
+      id: 'models',
+      icon: 'sliders',
+      title: '大模型与连接',
+      sub: '多 AI 连接池 · 5 场景分配',
+      badge: connections.value.length > 0 ? `${connections.value.length}` : undefined,
+    },
+    { id: 'engines', icon: 'radio', title: '语音与地图引擎', sub: 'TTS / ASR 模型 · 高德 API' },
     { id: 'vocab', icon: 'mic', title: '语音词库', sub: '识别热词 · 错词纠正 · 读音' },
     { id: 'archive', icon: 'film', title: '黑匣子存储', sub: '轨迹延时 · 发车初始化' },
-    { id: 'models', icon: 'sliders', title: '大模型路由', sub: '5 任务分流 · 离线保底' },
     {
       id: 'preflight',
       icon: 'shield',
@@ -347,17 +368,42 @@ function handleTextFileImport(event: Event, targetField: 'custom_persona_prompt'
   reader.readAsText(file, 'utf-8')
 }
 
-// ==================== 5 任务大模型路由状态 ====================
+// ==================== 多 AI 连接池 & 5 场景大模型路由状态 ====================
 const loadingConfig = ref<boolean>(false)
 const savingConfig = ref<boolean>(false)
 const saveBanner = ref<{ ok: boolean; msg: string } | null>(null)
 const templates = ref<ProviderTemplate[]>([])
 const installedLocalModels = ref<string[]>([])
+const connections = ref<LlmConnectionItem[]>([])
 const activeMacroPreset = ref<'' | 'unified_single' | 'cost_split' | 'pure_local'>('')
+
+const showConnEditor = ref<boolean>(false)
+const connSaving = ref<boolean>(false)
+const connFetchingId = ref<string>('')
+const confirmDeleteConnId = ref<string>('')
+const connRowTests = reactive<Record<string, SlotTestResult>>({})
+const connDraftTest = reactive<SlotTestResult>({ testing: false, text: '' })
+
+const connDraft = reactive({
+  id: '',
+  name: '',
+  provider_label: '',
+  base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+  api_key: '',
+  has_api_key: false,
+  api_key_masked: '',
+  clear_api_key: false,
+  default_model: 'qwen-vl-plus',
+  models: [] as string[],
+  extra_models_input: '',
+  supports_vision: true,
+  enable_tools: true,
+})
 
 const form = reactive({
   chat: {
     mode: 'cloud' as 'cloud' | 'local_only',
+    connection_id: '',
     provider_label: '阿里百炼',
     base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     model: 'qwen-plus',
@@ -370,6 +416,7 @@ const form = reactive({
   },
   vision: {
     mode: 'inherit_chat' as 'inherit_chat' | 'custom' | 'local_only',
+    connection_id: '',
     provider_label: '火山豆包',
     base_url: 'https://ark.cn-beijing.volces.com/api/v3',
     model: 'doubao-seed-1-6-250615',
@@ -380,6 +427,7 @@ const form = reactive({
   },
   background: {
     mode: 'local_only' as 'local_only' | 'inherit_chat' | 'custom',
+    connection_id: '',
     provider_label: '智谱GLM',
     base_url: 'https://open.bigmodel.cn/api/paas/v4',
     model: 'glm-4-flash',
@@ -390,6 +438,7 @@ const form = reactive({
   },
   scout: {
     mode: 'local_only' as 'local_only' | 'inherit_chat' | 'custom',
+    connection_id: '',
     provider_label: '本地离线引擎',
     base_url: 'http://127.0.0.1:11434/v1',
     model: 'qwen3.5:9b',
@@ -399,6 +448,7 @@ const form = reactive({
     clear_api_key: false,
   },
   offline: {
+    connection_id: '',
     base_url: 'http://127.0.0.1:11434/v1',
     model: 'qwen3.5:9b',
     first_token_timeout_sec: 2.2,
@@ -413,14 +463,33 @@ const slotTests = reactive<Record<'chat' | 'vision' | 'background' | 'scout' | '
   offline: { testing: false, text: '' },
 })
 
+function findConnectionById(cid: string): LlmConnectionItem | undefined {
+  return connections.value.find((c) => c.id === cid)
+}
+
+function modelsForConnection(cid: string): string[] {
+  const conn = findConnectionById(cid)
+  if (!conn) return installedLocalModels.value
+  const base = Array.isArray(conn.models) ? [...conn.models] : []
+  if (conn.default_model && !base.includes(conn.default_model)) base.unshift(conn.default_model)
+  if (conn.is_local) {
+    for (const m of installedLocalModels.value) {
+      if (!base.includes(m)) base.push(m)
+    }
+  }
+  return base
+}
+
 function applyServerConfig(data: any) {
   if (Array.isArray(data.templates)) templates.value = data.templates
   if (Array.isArray(data.installed_local_models)) installedLocalModels.value = data.installed_local_models
+  if (Array.isArray(data.connections)) connections.value = data.connections
   const s = data.slots
   if (!s) return
 
   if (s.chat) {
     form.chat.mode = s.chat.mode === 'local_only' ? 'local_only' : 'cloud'
+    form.chat.connection_id = s.chat.connection_id || ''
     form.chat.provider_label = s.chat.provider_label || ''
     form.chat.base_url = s.chat.base_url || ''
     form.chat.model = s.chat.model || ''
@@ -433,6 +502,7 @@ function applyServerConfig(data: any) {
   }
   if (s.vision) {
     form.vision.mode = s.vision.mode || 'inherit_chat'
+    form.vision.connection_id = s.vision.connection_id || ''
     form.vision.provider_label = s.vision.provider_label || ''
     form.vision.base_url = s.vision.base_url || ''
     form.vision.model = s.vision.model || ''
@@ -443,6 +513,7 @@ function applyServerConfig(data: any) {
   }
   if (s.background) {
     form.background.mode = s.background.mode || 'local_only'
+    form.background.connection_id = s.background.connection_id || ''
     form.background.provider_label = s.background.provider_label || ''
     form.background.base_url = s.background.base_url || ''
     form.background.model = s.background.model || ''
@@ -453,6 +524,7 @@ function applyServerConfig(data: any) {
   }
   if (s.scout) {
     form.scout.mode = s.scout.mode || 'local_only'
+    form.scout.connection_id = s.scout.connection_id || ''
     form.scout.provider_label = s.scout.provider_label || ''
     form.scout.base_url = s.scout.base_url || ''
     form.scout.model = s.scout.model || 'qwen3.5:9b'
@@ -462,9 +534,228 @@ function applyServerConfig(data: any) {
     form.scout.clear_api_key = false
   }
   if (s.offline) {
+    form.offline.connection_id = s.offline.connection_id || ''
     form.offline.base_url = s.offline.base_url || 'http://127.0.0.1:11434/v1'
     form.offline.model = s.offline.model || 'qwen3.5:9b'
     form.offline.first_token_timeout_sec = Number(s.offline.first_token_timeout_sec || 2.2)
+  }
+}
+
+function onSlotConnectionChange(slot: 'chat' | 'vision' | 'background' | 'scout' | 'offline') {
+  const cid = form[slot].connection_id
+  const conn = findConnectionById(cid)
+  if (!conn) return
+  form[slot].base_url = conn.base_url
+  if (slot !== 'offline') {
+    form[slot].provider_label = conn.name || conn.provider_label
+  }
+  if (slot === 'chat') {
+    form.chat.supports_vision = conn.supports_vision
+    form.chat.enable_tools = conn.enable_tools
+  }
+  const cand = modelsForConnection(cid)
+  if (conn.default_model) {
+    form[slot].model = conn.default_model
+  } else if (cand.length > 0 && !cand.includes(form[slot].model)) {
+    form[slot].model = cand[0]
+  }
+  slotTests[slot].text = ''
+}
+
+function openNewConnectionEditor(tpl?: ProviderTemplate) {
+  connDraft.id = ''
+  connDraft.name = tpl ? tpl.label.split(' ')[0] + ' 连接' : '新 AI 连接'
+  connDraft.provider_label = tpl ? tpl.label.split(' ')[0] : ''
+  connDraft.base_url = tpl ? tpl.base_url : 'https://api.siliconflow.cn/v1'
+  connDraft.api_key = ''
+  connDraft.has_api_key = false
+  connDraft.api_key_masked = ''
+  connDraft.clear_api_key = false
+  connDraft.default_model = tpl ? tpl.recommended_unified_model || tpl.recommended_chat_model : ''
+  const initModels = tpl
+    ? Array.from(new Set([tpl.recommended_unified_model, tpl.recommended_chat_model, tpl.recommended_cheap_model].filter(Boolean)))
+    : []
+  connDraft.models = initModels
+  connDraft.extra_models_input = initModels.join(', ')
+  connDraft.supports_vision = tpl ? tpl.supports_vision_default : true
+  connDraft.enable_tools = true
+  connDraftTest.text = ''
+  showConnEditor.value = true
+}
+
+function openEditConnectionEditor(conn: LlmConnectionItem) {
+  connDraft.id = conn.id
+  connDraft.name = conn.name
+  connDraft.provider_label = conn.provider_label
+  connDraft.base_url = conn.base_url
+  connDraft.api_key = ''
+  connDraft.has_api_key = conn.has_api_key
+  connDraft.api_key_masked = conn.api_key_masked
+  connDraft.clear_api_key = false
+  connDraft.default_model = conn.default_model
+  connDraft.models = [...(conn.models || [])]
+  connDraft.extra_models_input = (conn.models || []).join(', ')
+  connDraft.supports_vision = conn.supports_vision !== false
+  connDraft.enable_tools = conn.enable_tools !== false
+  connDraftTest.text = ''
+  showConnEditor.value = true
+}
+
+function applyTemplateToConnDraft(tpl: ProviderTemplate) {
+  if (!connDraft.id) {
+    connDraft.name = tpl.label.split(' ')[0] + ' 连接'
+  }
+  connDraft.provider_label = tpl.label.split(' ')[0]
+  connDraft.base_url = tpl.base_url
+  connDraft.default_model = tpl.recommended_unified_model || tpl.recommended_chat_model
+  const initModels = Array.from(
+    new Set([tpl.recommended_unified_model, tpl.recommended_chat_model, tpl.recommended_cheap_model].filter(Boolean)),
+  )
+  connDraft.models = initModels
+  connDraft.extra_models_input = initModels.join(', ')
+  connDraft.supports_vision = tpl.supports_vision_default
+  connDraftTest.text = ''
+}
+
+function buildConnDraftPayload() {
+  const parsedModels = connDraft.extra_models_input
+    .replace(/，/g, ',')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (connDraft.default_model && !parsedModels.includes(connDraft.default_model)) {
+    parsedModels.unshift(connDraft.default_model)
+  }
+  return {
+    id: connDraft.id || undefined,
+    name: connDraft.name || connDraft.provider_label || '自定义 AI 连接',
+    provider_label: connDraft.provider_label,
+    base_url: connDraft.base_url,
+    api_key: connDraft.api_key,
+    clear_api_key: connDraft.clear_api_key,
+    default_model: connDraft.default_model || parsedModels[0] || '',
+    models: parsedModels,
+    supports_vision: connDraft.supports_vision,
+    enable_tools: connDraft.enable_tools,
+  }
+}
+
+async function saveConnectionDraft() {
+  connSaving.value = true
+  try {
+    const res = await fetch('/api/llm/connections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildConnDraftPayload()),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      applyServerConfig(data)
+      showConnEditor.value = false
+      saveBanner.value = { ok: true, msg: `AI 连接「${data.connection?.name || connDraft.name}」已保存并热生效` }
+      emit('tripUpdated')
+    } else {
+      saveBanner.value = { ok: false, msg: data.error || '保存连接失败' }
+    }
+  } catch {
+    saveBanner.value = { ok: false, msg: '保存连接请求异常' }
+  } finally {
+    connSaving.value = false
+  }
+}
+
+async function deleteConnectionItem(cid: string) {
+  try {
+    const res = await fetch(`/api/llm/connections/${encodeURIComponent(cid)}`, { method: 'DELETE' })
+    const data = await res.json()
+    confirmDeleteConnId.value = ''
+    if (data.ok) {
+      applyServerConfig(data)
+      saveBanner.value = { ok: true, msg: '已移除该 AI 连接，关联场景已自动安全回退' }
+      emit('tripUpdated')
+    }
+  } catch {
+    confirmDeleteConnId.value = ''
+  }
+}
+
+async function fetchModelsForConnection(cid = '', useDraft = false) {
+  const trackKey = useDraft ? '__draft__' : cid
+  connFetchingId.value = trackKey
+  try {
+    const body = useDraft
+      ? { conn_id: connDraft.id || '', draft_conn: buildConnDraftPayload() }
+      : { conn_id: cid }
+    const res = await fetch('/api/llm/connections/models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const data = await res.json()
+    if (data.ok && Array.isArray(data.models)) {
+      if (Array.isArray(data.connections)) connections.value = data.connections
+      if (useDraft) {
+        const merged = Array.from(new Set([...data.models]))
+        connDraft.models = merged
+        connDraft.extra_models_input = merged.slice(0, 18).join(', ')
+        if (!connDraft.default_model && merged.length > 0) connDraft.default_model = merged[0]
+        connDraftTest.ok = true
+        connDraftTest.text = `已获取 ${data.count} 个模型 (${data.latency_ms}ms)`
+      } else {
+        connRowTests[cid] = { testing: false, ok: true, text: `已同步 ${data.count} 个可用模型 (${data.latency_ms}ms)` }
+      }
+    } else {
+      const errMsg = data.error || '拉取模型列表失败'
+      if (useDraft) {
+        connDraftTest.ok = false
+        connDraftTest.text = errMsg
+      } else {
+        connRowTests[cid] = { testing: false, ok: false, text: errMsg }
+      }
+    }
+  } catch {
+    if (useDraft) {
+      connDraftTest.ok = false
+      connDraftTest.text = '拉取模型列表超时'
+    } else {
+      connRowTests[cid] = { testing: false, ok: false, text: '拉取模型列表超时' }
+    }
+  } finally {
+    connFetchingId.value = ''
+  }
+}
+
+async function testConnectionItem(cid = '', useDraft = false) {
+  if (useDraft) {
+    connDraftTest.testing = true
+    connDraftTest.text = '测速中…'
+  } else {
+    connRowTests[cid] = { testing: true, text: '测速中…' }
+  }
+  try {
+    const body = useDraft
+      ? { conn_id: connDraft.id || '', draft_conn: buildConnDraftPayload(), model: connDraft.default_model }
+      : { conn_id: cid }
+    const res = await fetch('/api/llm/connections/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const data = await res.json()
+    const target = useDraft ? connDraftTest : (connRowTests[cid] = { testing: false, text: '' })
+    target.testing = false
+    if (data.ok) {
+      target.ok = true
+      target.text = `连通正常 ${data.latency_ms}ms · ${data.model}`
+    } else {
+      target.ok = false
+      target.text = data.error || '连接失败'
+    }
+  } catch {
+    const target = useDraft ? connDraftTest : (connRowTests[cid] = { testing: false, text: '' })
+    target.testing = false
+    target.ok = false
+    target.text = '测速请求超时'
   }
 }
 
@@ -486,6 +777,7 @@ function buildSlotsPayload() {
   return {
     chat: {
       mode: form.chat.mode,
+      connection_id: form.chat.connection_id,
       provider_label: form.chat.provider_label,
       base_url: form.chat.base_url,
       model: form.chat.model,
@@ -496,6 +788,7 @@ function buildSlotsPayload() {
     },
     vision: {
       mode: form.vision.mode,
+      connection_id: form.vision.connection_id,
       provider_label: form.vision.provider_label,
       base_url: form.vision.base_url,
       model: form.vision.model,
@@ -504,6 +797,7 @@ function buildSlotsPayload() {
     },
     background: {
       mode: form.background.mode,
+      connection_id: form.background.connection_id,
       provider_label: form.background.provider_label,
       base_url: form.background.base_url,
       model: form.background.model,
@@ -512,6 +806,7 @@ function buildSlotsPayload() {
     },
     scout: {
       mode: form.scout.mode,
+      connection_id: form.scout.connection_id,
       provider_label: form.scout.provider_label,
       base_url: form.scout.base_url,
       model: form.scout.model,
@@ -519,6 +814,7 @@ function buildSlotsPayload() {
       clear_api_key: form.scout.clear_api_key,
     },
     offline: {
+      connection_id: form.offline.connection_id,
       base_url: form.offline.base_url,
       model: form.offline.model,
       first_token_timeout_sec: Number(form.offline.first_token_timeout_sec || 2.2),
@@ -538,7 +834,8 @@ async function saveLlmConfig() {
     const data = await res.json()
     if (data.ok) {
       applyServerConfig(data)
-      saveBanner.value = { ok: true, msg: '5 任务模型路由配置已保存并热生效' }
+      saveBanner.value = { ok: true, msg: '5 场景大模型连接分配已保存并热生效' }
+      emit('tripUpdated')
       setTimeout(() => {
         if (saveBanner.value?.ok) saveBanner.value = null
       }, 3600)
@@ -568,7 +865,7 @@ async function testSlot(slot: 'chat' | 'vision' | 'background' | 'scout' | 'offl
     const data = await res.json()
     if (data.ok) {
       slotTests[slot].ok = true
-      slotTests[slot].text = `${data.latency_ms}ms · ${data.model}`
+      slotTests[slot].text = `${data.latency_ms}ms · ${data.provider_label || ''} · ${data.model}`
     } else {
       slotTests[slot].ok = false
       slotTests[slot].text = data.error || '连接失败'
@@ -895,14 +1192,233 @@ async function removeTtsPron(word: string) {
   } catch {}
 }
 
+// ==================== 语音引擎 (ASR / TTS) 与高德气象 API 热更新状态 ====================
+const savingEngines = ref<boolean>(false)
+const enginesBanner = ref<{ ok: boolean; msg: string } | null>(null)
+const ttsTestState = reactive<SlotTestResult>({ testing: false, text: '' })
+const ttsPreviewText = ref('前面十五公里就是折多山垭口啦，注意背阴弯道暗冰哦！')
+const amapTestState = reactive<SlotTestResult>({ testing: false, text: '' })
+let activePreviewAudio: HTMLAudioElement | null = null
+
+const enginesForm = reactive({
+  asr: {
+    sherpa_ready: false,
+    active_precision: 'none',
+    preferred_precision: 'auto' as 'auto' | 'fp32' | 'int8',
+    available_precisions: [] as string[],
+    preferred_vad_engine: 'auto' as 'auto' | 'ten_vad' | 'silero_vad',
+    active_vad_engine: 'none',
+    silero_vad_ready: false,
+    ten_vad_ready: false,
+    gtcrn_ready: false,
+    enable_gtcrn_denoiser: true,
+    speaker_verify_ready: false,
+    enable_echo_shield: true,
+    kws_ready: false,
+  },
+  tts: {
+    preferred_engine: 'auto' as 'auto' | 'local_offline' | 'edge_neural' | 'volc_bigtts' | 'remote_cosyvoice',
+    preferred_offline_model: 'auto',
+    active_offline_model: '',
+    installed_offline_models: [] as Array<{ id: string; label: string; kind: string }>,
+    sherpa_tts_ready: false,
+    is_kokoro: false,
+    cosyvoice_ready: false,
+    voice_preset: 'xiaoyi',
+    voice_presets: [] as Array<{ id: string; label: string; edge_voice: string }>,
+    edge_timeout_sec: 1.35,
+    custom_remote_tts_url: '',
+    volc_appid: '',
+    volc_access_token: '',
+    volc_has_token: false,
+    volc_token_masked: '',
+    clear_volc_token: false,
+    volc_cluster: 'volcano_tts',
+    volc_voice_type: 'zh_female_vv_uranus_bigtts',
+  },
+  external_apis: {
+    amap_web_key: '',
+    has_amap_key: false,
+    amap_key_masked: '',
+    clear_amap_key: false,
+  },
+})
+
+function applyEnginesPayload(data: any) {
+  if (!data) return
+  if (data.asr) {
+    Object.assign(enginesForm.asr, data.asr)
+  }
+  if (data.tts) {
+    enginesForm.tts.preferred_engine = data.tts.preferred_engine || 'auto'
+    enginesForm.tts.preferred_offline_model = data.tts.preferred_offline_model || 'auto'
+    enginesForm.tts.active_offline_model = data.tts.active_offline_model || ''
+    enginesForm.tts.installed_offline_models = Array.isArray(data.tts.installed_offline_models)
+      ? data.tts.installed_offline_models
+      : []
+    enginesForm.tts.sherpa_tts_ready = Boolean(data.tts.sherpa_tts_ready)
+    enginesForm.tts.is_kokoro = Boolean(data.tts.is_kokoro)
+    enginesForm.tts.cosyvoice_ready = Boolean(data.tts.cosyvoice_ready)
+    enginesForm.tts.voice_preset = data.tts.voice_preset || 'xiaoyi'
+    enginesForm.tts.voice_presets = Array.isArray(data.tts.voice_presets) ? data.tts.voice_presets : []
+    enginesForm.tts.edge_timeout_sec = Number(data.tts.edge_timeout_sec ?? 1.35)
+    enginesForm.tts.custom_remote_tts_url = data.tts.custom_remote_tts_url || ''
+    enginesForm.tts.volc_appid = data.tts.volc_appid || ''
+    enginesForm.tts.volc_has_token = Boolean(data.tts.volc_has_token)
+    enginesForm.tts.volc_token_masked = data.tts.volc_token_masked || ''
+    enginesForm.tts.volc_access_token = ''
+    enginesForm.tts.clear_volc_token = false
+    enginesForm.tts.volc_cluster = data.tts.volc_cluster || 'volcano_tts'
+    enginesForm.tts.volc_voice_type = data.tts.volc_voice_type || 'zh_female_vv_uranus_bigtts'
+  }
+  if (data.external_apis) {
+    enginesForm.external_apis.has_amap_key = Boolean(data.external_apis.has_amap_key)
+    enginesForm.external_apis.amap_key_masked = data.external_apis.amap_key_masked || ''
+    enginesForm.external_apis.amap_web_key = ''
+    enginesForm.external_apis.clear_amap_key = false
+  }
+}
+
+async function fetchEnginesConfig() {
+  try {
+    const res = await fetch('/api/engines/config')
+    if (res.ok) {
+      applyEnginesPayload(await res.json())
+    }
+  } catch {}
+}
+
+function buildTtsDraftPayload() {
+  return {
+    preferred_engine: enginesForm.tts.preferred_engine,
+    preferred_offline_model: enginesForm.tts.preferred_offline_model,
+    voice_preset: enginesForm.tts.voice_preset,
+    edge_timeout_sec: Number(enginesForm.tts.edge_timeout_sec || 1.35),
+    custom_remote_tts_url: enginesForm.tts.custom_remote_tts_url,
+    volc_appid: enginesForm.tts.volc_appid,
+    volc_access_token: enginesForm.tts.volc_access_token,
+    clear_volc_token: enginesForm.tts.clear_volc_token,
+    volc_cluster: enginesForm.tts.volc_cluster,
+    volc_voice_type: enginesForm.tts.volc_voice_type,
+  }
+}
+
+async function saveEnginesConfig() {
+  savingEngines.value = true
+  enginesBanner.value = null
+  try {
+    const res = await fetch('/api/engines/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        asr: {
+          preferred_precision: enginesForm.asr.preferred_precision,
+          preferred_vad_engine: enginesForm.asr.preferred_vad_engine,
+          enable_gtcrn_denoiser: enginesForm.asr.enable_gtcrn_denoiser,
+          enable_echo_shield: enginesForm.asr.enable_echo_shield,
+        },
+        tts: buildTtsDraftPayload(),
+        external_apis: {
+          amap_web_key: enginesForm.external_apis.amap_web_key,
+          clear_amap_key: enginesForm.external_apis.clear_amap_key,
+        },
+      }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      applyEnginesPayload(data)
+      enginesBanner.value = { ok: true, msg: '语音识别、语音合成与地图气象 API 配置已保存并热生效' }
+      emit('tripUpdated')
+      setTimeout(() => {
+        if (enginesBanner.value?.ok) enginesBanner.value = null
+      }, 3600)
+    } else {
+      enginesBanner.value = { ok: false, msg: '保存引擎配置失败' }
+    }
+  } catch {
+    enginesBanner.value = { ok: false, msg: '保存请求异常' }
+  } finally {
+    savingEngines.value = false
+  }
+}
+
+async function testAndPlayTts() {
+  ttsTestState.testing = true
+  ttsTestState.text = '正在合成试听音频…'
+  try {
+    const res = await fetch('/api/engines/tts/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: ttsPreviewText.value || '你好呀，副驾语音合成引擎测试通过！',
+        draft_tts: buildTtsDraftPayload(),
+      }),
+    })
+    const data = await res.json()
+    if (data.ok && data.audio_b64) {
+      ttsTestState.ok = true
+      ttsTestState.text = `合成耗时 ${data.latency_ms}ms · 实际命中引擎: ${data.provider}`
+      const bin = atob(data.audio_b64)
+      const bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+      const blob = new Blob([bytes], { type: data.mime || 'audio/wav' })
+      const url = URL.createObjectURL(blob)
+      if (activePreviewAudio) {
+        activePreviewAudio.pause()
+      }
+      activePreviewAudio = new Audio(url)
+      activePreviewAudio.onended = () => URL.revokeObjectURL(url)
+      void activePreviewAudio.play().catch(() => {})
+    } else {
+      ttsTestState.ok = false
+      ttsTestState.text = data.error || '语音合成失败'
+    }
+  } catch {
+    ttsTestState.ok = false
+    ttsTestState.text = '试听请求超时'
+  } finally {
+    ttsTestState.testing = false
+  }
+}
+
+async function testAmapKey() {
+  amapTestState.testing = true
+  amapTestState.text = '正在请求高德实时气象…'
+  try {
+    const res = await fetch('/api/engines/amap/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ amap_web_key: enginesForm.external_apis.amap_web_key }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      amapTestState.ok = true
+      amapTestState.text = `连通正常 ${data.latency_ms}ms · 实测气象: ${data.summary}`
+    } else {
+      amapTestState.ok = false
+      amapTestState.text = data.error || '高德 Key 校验未通过'
+    }
+  } catch {
+    amapTestState.ok = false
+    amapTestState.text = '高德接口请求超时'
+  } finally {
+    amapTestState.testing = false
+  }
+}
+
 onMounted(() => {
   void fetchTripsData()
   void fetchLlmConfig()
+  void fetchEnginesConfig()
   void fetchVocabData()
   window.addEventListener('keydown', handleKeydown)
 })
 
 onUnmounted(() => {
+  if (activePreviewAudio) {
+    activePreviewAudio.pause()
+    activePreviewAudio = null
+  }
   window.removeEventListener('keydown', handleKeydown)
 })
 </script>
@@ -983,7 +1499,17 @@ onUnmounted(() => {
                 @click="saveLlmConfig"
               >
                 <HudIcon name="check" :size="15" />
-                <span>{{ savingConfig ? '保存中…' : '保存模型路由' }}</span>
+                <span>{{ savingConfig ? '保存中…' : '保存场景路由' }}</span>
+              </button>
+              <button
+                v-else-if="activeSection === 'engines'"
+                type="button"
+                class="btn-primary"
+                :disabled="savingEngines"
+                @click="saveEnginesConfig"
+              >
+                <HudIcon name="check" :size="15" />
+                <span>{{ savingEngines ? '热重载中…' : '保存引擎配置' }}</span>
               </button>
               <button
                 v-else-if="activeSection === 'preflight'"
@@ -1018,6 +1544,14 @@ onUnmounted(() => {
           >
             <HudIcon :name="saveBanner.ok ? 'check' : 'alert'" :size="15" />
             <span>{{ stripEmoji(saveBanner.msg) }}</span>
+          </div>
+          <div
+            v-if="activeSection === 'engines' && enginesBanner"
+            class="toast-banner"
+            :class="{ err: !enginesBanner.ok }"
+          >
+            <HudIcon :name="enginesBanner.ok ? 'check' : 'alert'" :size="15" />
+            <span>{{ stripEmoji(enginesBanner.msg) }}</span>
           </div>
           <div
             v-if="activeSection === 'vocab' && vocabBanner"
@@ -1641,8 +2175,285 @@ onUnmounted(() => {
               </section>
             </template>
 
-            <!-- ==================== 分页 4: 5 任务大模型路由 ==================== -->
+            <!-- ==================== 分页 4: 多 AI 连接池与 5 场景路由 ==================== -->
             <template v-else-if="activeSection === 'models'">
+              <!-- 模块 A: 多 AI 大模型连接池管理 -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>AI 大模型连接池（支持添加多个云端 / 局域网 / 本机连接）</h3>
+                    <p>可同时添加多个不同平台 API 或多台 Ollama 主机，下方各场景可直接下拉绑定不同连接与模型</p>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn-accent"
+                    @click="showConnEditor && !connDraft.id ? (showConnEditor = false) : openNewConnectionEditor()"
+                  >
+                    <HudIcon :name="showConnEditor && !connDraft.id ? 'close' : 'plus'" :size="14" />
+                    <span>{{ showConnEditor && !connDraft.id ? '收起表单' : '添加 AI 连接' }}</span>
+                  </button>
+                </div>
+
+                <!-- 已保存的 AI 连接卡片列表 -->
+                <div v-if="connections.length > 0" class="conn-grid">
+                  <div
+                    v-for="conn in connections"
+                    :key="conn.id"
+                    class="conn-item"
+                    :class="{ editing: showConnEditor && connDraft.id === conn.id }"
+                  >
+                    <div class="conn-item-top">
+                      <div class="conn-title-wrap">
+                        <HudIcon :name="conn.is_local ? 'shield' : 'cloud'" :size="15" class="conn-icon" />
+                        <strong>{{ conn.name }}</strong>
+                        <span class="pill-tag" :class="conn.is_local ? 'emerald' : 'cyan'">
+                          {{ conn.is_local ? '本地 / 局域网' : '云端 API' }}
+                        </span>
+                        <span v-if="conn.supports_vision" class="pill-tag">多模态看图</span>
+                        <span
+                          class="pill-tag"
+                          :class="conn.has_api_key ? 'emerald' : 'warn-pill'"
+                        >
+                          {{ conn.is_local ? '免密钥' : conn.has_api_key ? `密钥 ${conn.api_key_masked}` : '待填密钥' }}
+                        </span>
+                      </div>
+
+                      <div class="inline-actions">
+                        <button
+                          type="button"
+                          class="btn-test"
+                          :disabled="connFetchingId === conn.id"
+                          title="从该接口拉取最新可用模型列表"
+                          @click="fetchModelsForConnection(conn.id, false)"
+                        >
+                          <HudIcon name="refresh" :size="12" />
+                          <span>{{ connFetchingId === conn.id ? '拉取中…' : '拉取模型' }}</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-test"
+                          :disabled="connRowTests[conn.id]?.testing"
+                          @click="testConnectionItem(conn.id, false)"
+                        >
+                          <HudIcon name="zap" :size="12" />
+                          <span>测速</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="btn-test"
+                          @click="openEditConnectionEditor(conn)"
+                        >
+                          <HudIcon name="edit" :size="12" />
+                          <span>编辑</span>
+                        </button>
+                        <template v-if="connections.length > 1">
+                          <button
+                            v-if="confirmDeleteConnId !== conn.id"
+                            type="button"
+                            class="btn-test danger-hover"
+                            title="删除该连接"
+                            @click="confirmDeleteConnId = conn.id"
+                          >
+                            <HudIcon name="trash" :size="12" />
+                          </button>
+                          <template v-else>
+                            <button
+                              type="button"
+                              class="btn-danger btn-xs"
+                              @click="deleteConnectionItem(conn.id)"
+                            >
+                              确认删除
+                            </button>
+                            <button
+                              type="button"
+                              class="btn-test"
+                              @click="confirmDeleteConnId = ''"
+                            >
+                              取消
+                            </button>
+                          </template>
+                        </template>
+                      </div>
+                    </div>
+
+                    <div class="conn-meta-line">
+                      <code>{{ conn.base_url }}</code>
+                      <span v-if="conn.models.length > 0" class="conn-models-preview">
+                        默认: <strong>{{ conn.default_model || conn.models[0] }}</strong>
+                        <small v-if="conn.models.length > 1">（共 {{ conn.models.length }} 个候选模型）</small>
+                      </span>
+                    </div>
+
+                    <div
+                      v-if="connRowTests[conn.id]?.text"
+                      class="slot-test-result"
+                      :class="{ ok: connRowTests[conn.id]?.ok, fail: connRowTests[conn.id]?.ok === false }"
+                    >
+                      {{ stripEmoji(connRowTests[conn.id]?.text) }}
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 内联新建 / 编辑 AI 连接面板 -->
+                <div v-if="showConnEditor" class="sub-panel">
+                  <div class="field-head-row">
+                    <strong>{{ connDraft.id ? `编辑连接：${connDraft.name}` : '新增 AI 大模型连接' }}</strong>
+                    <button type="button" class="text-danger-btn" @click="showConnEditor = false">关闭</button>
+                  </div>
+
+                  <div v-if="templates.length > 0" class="template-strip">
+                    <span class="strip-label">快捷套用厂商模板</span>
+                    <div class="chip-list">
+                      <button
+                        v-for="tpl in templates"
+                        :key="tpl.id"
+                        type="button"
+                        class="ghost-chip"
+                        :title="tpl.hint"
+                        @click="applyTemplateToConnDraft(tpl)"
+                      >
+                        {{ tpl.label }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="form-grid two">
+                    <label class="form-field">
+                      <span>连接名称（便于下方场景选择区分）</span>
+                      <input
+                        v-model.trim="connDraft.name"
+                        type="text"
+                        placeholder="如：DeepSeek 对话主力 / 家里4090 Ollama / 百炼视觉"
+                      />
+                    </label>
+                    <label class="form-field">
+                      <span>接口地址 (Base URL，OpenAI /v1 兼容)</span>
+                      <input
+                        v-model.trim="connDraft.base_url"
+                        type="text"
+                        placeholder="https://.../v1 或 http://192.168.1.x:11434/v1"
+                      />
+                    </label>
+
+                    <div class="form-field full">
+                      <div class="field-head-row">
+                        <span>API Key（本机或局域网 Ollama 可留空）</span>
+                        <button
+                          v-if="connDraft.has_api_key"
+                          type="button"
+                          class="text-danger-btn"
+                          @click="connDraft.clear_api_key = true; connDraft.has_api_key = false; connDraft.api_key = ''"
+                        >
+                          清空已存密钥
+                        </button>
+                      </div>
+                      <input
+                        v-model.trim="connDraft.api_key"
+                        type="password"
+                        autocomplete="off"
+                        :placeholder="
+                          connDraft.clear_api_key
+                            ? '保存后将清空密钥，也可直接粘贴新 Key'
+                            : connDraft.has_api_key && connDraft.api_key_masked
+                              ? `已存密钥 ${connDraft.api_key_masked}（留空保持不变，输入新 Key 覆盖）`
+                              : '粘贴 API Key (sk-...)；本地 Ollama 免填'
+                        "
+                        @input="connDraft.clear_api_key = false"
+                      />
+                    </div>
+
+                    <div class="form-field">
+                      <div class="field-head-row">
+                        <span>默认首选模型 (Default Model)</span>
+                        <button
+                          type="button"
+                          class="btn-ghost-sm"
+                          :disabled="connFetchingId === '__draft__'"
+                          @click="fetchModelsForConnection('', true)"
+                        >
+                          <HudIcon name="refresh" :size="12" />
+                          <span>{{ connFetchingId === '__draft__' ? '正在拉取…' : '从接口拉取模型列表' }}</span>
+                        </button>
+                      </div>
+                      <input
+                        v-model.trim="connDraft.default_model"
+                        type="text"
+                        placeholder="如 qwen-vl-plus / deepseek-chat / qwen3.5:4b"
+                      />
+                    </div>
+
+                    <label class="form-field">
+                      <span>该连接下的常用候选模型（逗号分隔，方便不同场景切换）</span>
+                      <input
+                        v-model="connDraft.extra_models_input"
+                        type="text"
+                        placeholder="如 qwen-plus, qwen-vl-max, qwen-turbo"
+                      />
+                    </label>
+                  </div>
+
+                  <div v-if="connDraft.models.length > 0" class="template-strip">
+                    <span class="strip-label">点击设为默认模型</span>
+                    <div class="chip-list">
+                      <button
+                        v-for="m in connDraft.models.slice(0, 24)"
+                        :key="m"
+                        type="button"
+                        class="ghost-chip"
+                        :class="{ active: connDraft.default_model === m }"
+                        @click="connDraft.default_model = m"
+                      >
+                        {{ m }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="setting-row compact-top">
+                    <div class="sr-text">
+                      <span class="sr-title">该连接支持多模态图片理解 (Vision)</span>
+                      <span class="sr-desc">开启后可用于「拍照看景」与「视觉观察哨」场景</span>
+                    </div>
+                    <button
+                      type="button"
+                      class="ui-switch"
+                      :class="{ on: connDraft.supports_vision }"
+                      @click="connDraft.supports_vision = !connDraft.supports_vision"
+                    >
+                      <span class="ui-switch-knob"></span>
+                    </button>
+                  </div>
+
+                  <div
+                    v-if="connDraftTest.text"
+                    class="slot-test-result"
+                    :class="{ ok: connDraftTest.ok, fail: connDraftTest.ok === false }"
+                  >
+                    {{ stripEmoji(connDraftTest.text) }}
+                  </div>
+
+                  <div class="sub-panel-foot gap-row">
+                    <button
+                      type="button"
+                      class="btn-secondary"
+                      :disabled="connDraftTest.testing"
+                      @click="testConnectionItem('', true)"
+                    >
+                      <HudIcon name="zap" :size="14" />
+                      <span>{{ connDraftTest.testing ? '测速中…' : '测试连接' }}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-primary"
+                      :disabled="connSaving"
+                      @click="saveConnectionDraft"
+                    >
+                      <HudIcon name="check" :size="14" />
+                      <span>{{ connSaving ? '保存中…' : '保存该 AI 连接' }}</span>
+                    </button>
+                  </div>
+                </div>
+              </section>
+
               <!-- 顶部三套一键省钱方案卡 -->
               <div class="preset-cards">
                 <button
@@ -1655,7 +2466,7 @@ onUnmounted(() => {
                     <HudIcon name="sparkles" :size="15" />
                     <strong>单全模态全包</strong>
                   </div>
-                  <span>仅填 1 套多模态主模型，慢脑与观察哨走本地免费</span>
+                  <span>主对话选多模态连接兼顾看图，慢脑与观察哨走离线底座</span>
                 </button>
 
                 <button
@@ -1666,9 +2477,9 @@ onUnmounted(() => {
                 >
                   <div class="pc-top">
                     <HudIcon name="wallet" :size="15" />
-                    <strong>分任务混搭省钱</strong>
+                    <strong>多连接场景混搭</strong>
                   </div>
-                  <span>高频聊天用低价文本模型，仅拍照时按需调视觉模型</span>
+                  <span>聊天、看图、慢脑、观察哨各自绑定最合适的连接与模型</span>
                 </button>
 
                 <button
@@ -1681,7 +2492,7 @@ onUnmounted(() => {
                     <HudIcon name="shield" :size="15" />
                     <strong>纯本地零费用</strong>
                   </div>
-                  <span>全部 5 项任务均走本机 Ollama，零云端账单</span>
+                  <span>全部 5 大场景均走离线 Ollama 连接，零云端账单</span>
                 </button>
               </div>
 
@@ -1692,10 +2503,10 @@ onUnmounted(() => {
                     <span class="slot-index">01</span>
                     <div>
                       <div class="slot-heading">
-                        <strong>日常对话与工具调用</strong>
+                        <strong>日常对话与控车工具</strong>
                         <span class="pill-tag cyan">高频主力</span>
                       </div>
-                      <p>负责语音问答、动态改路线、条件提醒与时间轴回溯</p>
+                      <p>负责语音问答、动态改路线、随口记账、条件提醒与时间轴回溯</p>
                     </div>
                   </div>
 
@@ -1707,7 +2518,7 @@ onUnmounted(() => {
                         :class="{ active: form.chat.mode === 'cloud' }"
                         @click="form.chat.mode = 'cloud'"
                       >
-                        云端接口
+                        指定 AI 连接
                       </button>
                       <button
                         type="button"
@@ -1715,7 +2526,7 @@ onUnmounted(() => {
                         :class="{ active: form.chat.mode === 'local_only' }"
                         @click="form.chat.mode = 'local_only'"
                       >
-                        本地免费
+                        跟随离线底座
                       </button>
                     </div>
                     <button
@@ -1739,32 +2550,44 @@ onUnmounted(() => {
                 </div>
 
                 <template v-if="form.chat.mode === 'cloud'">
-                  <div v-if="templates.length > 0" class="template-strip">
-                    <span class="strip-label">快捷填充厂商</span>
+                  <div class="form-grid two">
+                    <label class="form-field">
+                      <span>选择 AI 连接</span>
+                      <select v-model="form.chat.connection_id" @change="onSlotConnectionChange('chat')">
+                        <option value="">-- 手动直填参数 --</option>
+                        <option v-for="c in connections" :key="c.id" :value="c.id">
+                          {{ c.name }} ({{ c.is_local ? '本地' : '云端' }} · {{ c.default_model || c.base_url }})
+                        </option>
+                      </select>
+                    </label>
+                    <label class="form-field">
+                      <span>指定模型名称 (Model ID)</span>
+                      <input v-model.trim="form.chat.model" type="text" placeholder="如 deepseek-chat / qwen-vl-plus" />
+                    </label>
+                  </div>
+
+                  <div v-if="modelsForConnection(form.chat.connection_id).length > 0" class="template-strip">
+                    <span class="strip-label">快捷选模型</span>
                     <div class="chip-list">
                       <button
-                        v-for="tpl in templates"
-                        :key="tpl.id"
+                        v-for="m in modelsForConnection(form.chat.connection_id).slice(0, 18)"
+                        :key="m"
                         type="button"
                         class="ghost-chip"
-                        :title="tpl.hint"
-                        @click="applyTemplateToSlot('chat', tpl)"
+                        :class="{ active: form.chat.model === m }"
+                        @click="form.chat.model = m"
                       >
-                        {{ tpl.label }}
+                        {{ m }}
                       </button>
                     </div>
                   </div>
 
-                  <div class="form-grid two">
+                  <div v-if="!form.chat.connection_id" class="form-grid two">
                     <label class="form-field">
                       <span>接口地址 (Base URL)</span>
                       <input v-model.trim="form.chat.base_url" type="text" placeholder="https://.../v1" />
                     </label>
-                    <label class="form-field">
-                      <span>模型名称 (Model ID)</span>
-                      <input v-model.trim="form.chat.model" type="text" placeholder="如 qwen-plus / deepseek-chat" />
-                    </label>
-                    <div class="form-field full">
+                    <div class="form-field">
                       <div class="field-head-row">
                         <span>API Key</span>
                         <button
@@ -1789,7 +2612,7 @@ onUnmounted(() => {
                   <div class="setting-row compact-top">
                     <div class="sr-text">
                       <span class="sr-title">该模型原生支持图片理解</span>
-                      <span class="sr-desc">开启后，「拍照看景」可直接复用本模型，无需单独配置第二个密钥</span>
+                      <span class="sr-desc">开启后，「拍照看景」可直接复用本场景连接与模型</span>
                     </div>
                     <button
                       type="button"
@@ -1813,7 +2636,7 @@ onUnmounted(() => {
                         <strong>车窗拍照识景与路况</strong>
                         <span class="pill-tag">按需触发</span>
                       </div>
-                      <p>仅在点击「拍窗外」或口头要求看图时调用；L2 弱网自动转交本地</p>
+                      <p>仅在点击「拍窗外」或口头要求看图时调用；L2 弱网自动转交离线底座</p>
                     </div>
                   </div>
 
@@ -1825,7 +2648,7 @@ onUnmounted(() => {
                         :class="{ active: form.vision.mode === 'inherit_chat' }"
                         @click="form.vision.mode = 'inherit_chat'"
                       >
-                        复用主模型
+                        复用主对话
                       </button>
                       <button
                         type="button"
@@ -1833,7 +2656,7 @@ onUnmounted(() => {
                         :class="{ active: form.vision.mode === 'custom' }"
                         @click="form.vision.mode = 'custom'"
                       >
-                        独立指定
+                        指定 AI 连接
                       </button>
                       <button
                         type="button"
@@ -1841,7 +2664,7 @@ onUnmounted(() => {
                         :class="{ active: form.vision.mode === 'local_only' }"
                         @click="form.vision.mode = 'local_only'"
                       >
-                        本地免费
+                        跟随离线底座
                       </button>
                     </div>
                     <button
@@ -1865,31 +2688,44 @@ onUnmounted(() => {
                 </div>
 
                 <template v-if="form.vision.mode === 'custom'">
-                  <div class="template-strip">
-                    <span class="strip-label">视觉厂商模板</span>
+                  <div class="form-grid two">
+                    <label class="form-field">
+                      <span>选择视觉 AI 连接</span>
+                      <select v-model="form.vision.connection_id" @change="onSlotConnectionChange('vision')">
+                        <option value="">-- 手动直填参数 --</option>
+                        <option v-for="c in connections" :key="c.id" :value="c.id">
+                          {{ c.name }} ({{ c.is_local ? '本地' : '云端' }} · {{ c.default_model || c.base_url }})
+                        </option>
+                      </select>
+                    </label>
+                    <label class="form-field">
+                      <span>指定视觉模型名称</span>
+                      <input v-model.trim="form.vision.model" type="text" placeholder="如 qwen-vl-max / glm-4v-flash" />
+                    </label>
+                  </div>
+
+                  <div v-if="modelsForConnection(form.vision.connection_id).length > 0" class="template-strip">
+                    <span class="strip-label">快捷选模型</span>
                     <div class="chip-list">
                       <button
-                        v-for="tpl in templates.filter((t) => t.id !== 'deepseek')"
-                        :key="tpl.id"
+                        v-for="m in modelsForConnection(form.vision.connection_id).slice(0, 18)"
+                        :key="m"
                         type="button"
                         class="ghost-chip"
-                        @click="applyTemplateToSlot('vision', tpl)"
+                        :class="{ active: form.vision.model === m }"
+                        @click="form.vision.model = m"
                       >
-                        {{ tpl.label }}
+                        {{ m }}
                       </button>
                     </div>
                   </div>
 
-                  <div class="form-grid two">
+                  <div v-if="!form.vision.connection_id" class="form-grid two">
                     <label class="form-field">
                       <span>视觉接口地址 (Base URL)</span>
                       <input v-model.trim="form.vision.base_url" type="text" placeholder="https://.../v1" />
                     </label>
-                    <label class="form-field">
-                      <span>视觉模型名称</span>
-                      <input v-model.trim="form.vision.model" type="text" placeholder="如 qwen-vl-max / glm-4v-flash" />
-                    </label>
-                    <div class="form-field full">
+                    <div class="form-field">
                       <div class="field-head-row">
                         <span>API Key（同平台可留空共用）</span>
                         <button
@@ -1921,7 +2757,7 @@ onUnmounted(() => {
                     <div>
                       <div class="slot-heading">
                         <strong>后台慢脑与每日编年史</strong>
-                        <span class="pill-tag emerald">推荐本地</span>
+                        <span class="pill-tag emerald">推荐本地或免费小模型</span>
                       </div>
                       <p>空闲时静默归纳共同记忆与每日总结，对延迟不敏感</p>
                     </div>
@@ -1935,7 +2771,7 @@ onUnmounted(() => {
                         :class="{ active: form.background.mode === 'local_only' }"
                         @click="form.background.mode = 'local_only'"
                       >
-                        本地免费
+                        跟随离线底座
                       </button>
                       <button
                         type="button"
@@ -1943,7 +2779,7 @@ onUnmounted(() => {
                         :class="{ active: form.background.mode === 'inherit_chat' }"
                         @click="form.background.mode = 'inherit_chat'"
                       >
-                        复用主模型
+                        复用主对话
                       </button>
                       <button
                         type="button"
@@ -1951,7 +2787,7 @@ onUnmounted(() => {
                         :class="{ active: form.background.mode === 'custom' }"
                         @click="form.background.mode = 'custom'"
                       >
-                        独立小模型
+                        指定 AI 连接
                       </button>
                     </div>
                     <button
@@ -1975,31 +2811,44 @@ onUnmounted(() => {
                 </div>
 
                 <template v-if="form.background.mode === 'custom'">
-                  <div class="template-strip">
-                    <span class="strip-label">轻量厂商模板</span>
+                  <div class="form-grid two">
+                    <label class="form-field">
+                      <span>选择后台 AI 连接</span>
+                      <select v-model="form.background.connection_id" @change="onSlotConnectionChange('background')">
+                        <option value="">-- 手动直填参数 --</option>
+                        <option v-for="c in connections" :key="c.id" :value="c.id">
+                          {{ c.name }} ({{ c.is_local ? '本地' : '云端' }} · {{ c.default_model || c.base_url }})
+                        </option>
+                      </select>
+                    </label>
+                    <label class="form-field">
+                      <span>指定轻量模型名称</span>
+                      <input v-model.trim="form.background.model" type="text" placeholder="如 glm-4-flash / qwen-turbo" />
+                    </label>
+                  </div>
+
+                  <div v-if="modelsForConnection(form.background.connection_id).length > 0" class="template-strip">
+                    <span class="strip-label">快捷选模型</span>
                     <div class="chip-list">
                       <button
-                        v-for="tpl in templates"
-                        :key="tpl.id"
+                        v-for="m in modelsForConnection(form.background.connection_id).slice(0, 18)"
+                        :key="m"
                         type="button"
                         class="ghost-chip"
-                        @click="applyTemplateToSlot('background', tpl)"
+                        :class="{ active: form.background.model === m }"
+                        @click="form.background.model = m"
                       >
-                        {{ tpl.label }}
+                        {{ m }}
                       </button>
                     </div>
                   </div>
 
-                  <div class="form-grid two">
+                  <div v-if="!form.background.connection_id" class="form-grid two">
                     <label class="form-field">
                       <span>后台接口地址 (Base URL)</span>
                       <input v-model.trim="form.background.base_url" type="text" placeholder="https://.../v1" />
                     </label>
-                    <label class="form-field">
-                      <span>轻量模型名称</span>
-                      <input v-model.trim="form.background.model" type="text" placeholder="如 glm-4-flash / qwen-turbo" />
-                    </label>
-                    <div class="form-field full">
+                    <div class="form-field">
                       <div class="field-head-row">
                         <span>API Key</span>
                         <button
@@ -2031,7 +2880,7 @@ onUnmounted(() => {
                     <div>
                       <div class="slot-heading">
                         <strong>后台视觉观察哨 (Vision Scout)</strong>
-                        <span class="pill-tag emerald">推荐本地</span>
+                        <span class="pill-tag emerald">推荐本地多模态</span>
                       </div>
                       <p>跟慢车、超车完成双帧对比与沿途定时看景研判</p>
                     </div>
@@ -2053,7 +2902,7 @@ onUnmounted(() => {
                         :class="{ active: form.scout.mode === 'inherit_chat' }"
                         @click="form.scout.mode = 'inherit_chat'"
                       >
-                        复用主模型
+                        复用主对话
                       </button>
                       <button
                         type="button"
@@ -2061,7 +2910,7 @@ onUnmounted(() => {
                         :class="{ active: form.scout.mode === 'custom' }"
                         @click="form.scout.mode = 'custom'"
                       >
-                        独立指定
+                        指定 AI 连接
                       </button>
                     </div>
                     <button
@@ -2103,54 +2952,41 @@ onUnmounted(() => {
                       v-model.trim="form.scout.model"
                       class="compact-input"
                       type="text"
-                      placeholder="qwen3.5:9b"
+                      placeholder="qwen3.5:4b"
                     />
                   </div>
                 </template>
 
                 <template v-else-if="form.scout.mode === 'custom'">
-                  <div class="template-strip">
-                    <span class="strip-label">视觉厂商模板</span>
-                    <div class="chip-list">
-                      <button
-                        v-for="tpl in templates.filter((t) => t.id !== 'deepseek')"
-                        :key="tpl.id"
-                        type="button"
-                        class="ghost-chip"
-                        @click="applyTemplateToSlot('scout', tpl)"
-                      >
-                        {{ tpl.label }}
-                      </button>
-                    </div>
-                  </div>
                   <div class="form-grid two">
                     <label class="form-field">
-                      <span>观察哨接口地址 (Base URL)</span>
-                      <input v-model.trim="form.scout.base_url" type="text" placeholder="https://.../v1" />
+                      <span>选择观察哨 AI 连接</span>
+                      <select v-model="form.scout.connection_id" @change="onSlotConnectionChange('scout')">
+                        <option value="">-- 手动直填参数 --</option>
+                        <option v-for="c in connections" :key="c.id" :value="c.id">
+                          {{ c.name }} ({{ c.is_local ? '本地' : '云端' }} · {{ c.default_model || c.base_url }})
+                        </option>
+                      </select>
                     </label>
                     <label class="form-field">
-                      <span>视觉 Flash 模型名</span>
-                      <input v-model.trim="form.scout.model" type="text" placeholder="如 glm-4v-flash" />
+                      <span>指定视觉模型名</span>
+                      <input v-model.trim="form.scout.model" type="text" placeholder="如 glm-4v-flash / qwen3.5:9b" />
                     </label>
-                    <div class="form-field full">
-                      <div class="field-head-row">
-                        <span>API Key</span>
-                        <button
-                          v-if="form.scout.has_api_key"
-                          type="button"
-                          class="text-danger-btn"
-                          @click="markClearKey('scout')"
-                        >
-                          清空独立密钥
-                        </button>
-                      </div>
-                      <input
-                        v-model.trim="form.scout.api_key"
-                        type="password"
-                        autocomplete="off"
-                        :placeholder="keyPlaceholder('scout', true)"
-                        @input="form.scout.clear_api_key = false"
-                      />
+                  </div>
+
+                  <div v-if="modelsForConnection(form.scout.connection_id).length > 0" class="template-strip">
+                    <span class="strip-label">快捷选模型</span>
+                    <div class="chip-list">
+                      <button
+                        v-for="m in modelsForConnection(form.scout.connection_id).slice(0, 18)"
+                        :key="m"
+                        type="button"
+                        class="ghost-chip"
+                        :class="{ active: form.scout.model === m }"
+                        @click="form.scout.model = m"
+                      >
+                        {{ m }}
+                      </button>
                     </div>
                   </div>
                 </template>
@@ -2164,9 +3000,9 @@ onUnmounted(() => {
                     <div>
                       <div class="slot-heading">
                         <strong>L3 无人区断网与超时熔断底座</strong>
-                        <span class="pill-tag cyan">100% 离线</span>
+                        <span class="pill-tag cyan">100% 离线保底</span>
                       </div>
-                      <p>隧道无信号或云端首包超时自动无缝接管（Ollama / LM Studio）</p>
+                      <p>隧道无信号或云端首包超时自动无缝接管（选择本机或局域网 Ollama 连接）</p>
                     </div>
                   </div>
 
@@ -2191,30 +3027,19 @@ onUnmounted(() => {
                   {{ stripEmoji(slotTests.offline.text) }}
                 </div>
 
-                <div v-if="installedLocalModels.length > 0" class="template-strip">
-                  <span class="strip-label">已安装本地模型</span>
-                  <div class="chip-list">
-                    <button
-                      v-for="mName in installedLocalModels"
-                      :key="mName"
-                      type="button"
-                      class="ghost-chip"
-                      :class="{ active: form.offline.model === mName }"
-                      @click="form.offline.model = mName"
-                    >
-                      {{ mName }}
-                    </button>
-                  </div>
-                </div>
-
                 <div class="form-grid three">
                   <label class="form-field">
-                    <span>本地推理地址 (Ollama /v1)</span>
-                    <input v-model.trim="form.offline.base_url" type="text" placeholder="http://127.0.0.1:11434/v1" />
+                    <span>绑定离线推理连接</span>
+                    <select v-model="form.offline.connection_id" @change="onSlotConnectionChange('offline')">
+                      <option value="">-- 手动填写本地地址 --</option>
+                      <option v-for="c in connections" :key="c.id" :value="c.id">
+                        {{ c.name }} ({{ c.base_url }})
+                      </option>
+                    </select>
                   </label>
                   <label class="form-field">
-                    <span>默认本地多模态模型</span>
-                    <input v-model.trim="form.offline.model" type="text" placeholder="qwen3.5:9b 或 qwen3.5:4b" />
+                    <span>离线多模态模型</span>
+                    <input v-model.trim="form.offline.model" type="text" placeholder="qwen3.5:4b 或 qwen3.5:2b" />
                   </label>
                   <label class="form-field">
                     <span>云端首包熔断阈值 (秒)</span>
@@ -2226,6 +3051,311 @@ onUnmounted(() => {
                       max="15"
                     />
                   </label>
+                </div>
+
+                <div v-if="!form.offline.connection_id" class="form-grid one">
+                  <label class="form-field">
+                    <span>本地推理接口地址 (Ollama /v1)</span>
+                    <input v-model.trim="form.offline.base_url" type="text" placeholder="http://127.0.0.1:11434/v1" />
+                  </label>
+                </div>
+
+                <div v-if="modelsForConnection(form.offline.connection_id).length > 0" class="template-strip">
+                  <span class="strip-label">可用本地模型</span>
+                  <div class="chip-list">
+                    <button
+                      v-for="mName in modelsForConnection(form.offline.connection_id)"
+                      :key="mName"
+                      type="button"
+                      class="ghost-chip"
+                      :class="{ active: form.offline.model === mName }"
+                      @click="form.offline.model = mName"
+                    >
+                      {{ mName }}
+                    </button>
+                  </div>
+                </div>
+              </section>
+            </template>
+
+            <!-- ==================== 分页 4.5: 语音引擎 (TTS / ASR) 与地图气象 API 热更新 ==================== -->
+            <template v-else-if="activeSection === 'engines'">
+              <!-- 分组 A: 文字转语音 (TTS) 引擎、模型与云端 API 热选择 -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>文字转语音 (TTS) 引擎与 API 选择</h3>
+                    <p>支持在线神经语音、火山豆包流式语音、局域网独显 CosyVoice2 与本机离线 Kokoro 热切换并实时试听</p>
+                  </div>
+                  <span class="pill-tag" :class="enginesForm.tts.sherpa_tts_ready ? 'emerald' : 'cyan'">
+                    {{
+                      enginesForm.tts.active_offline_model
+                        ? `离线底座: ${enginesForm.tts.active_offline_model}`
+                        : '在线神经语音模式'
+                    }}
+                  </span>
+                </div>
+
+                <div class="form-grid two">
+                  <label class="form-field">
+                    <span>语音合成主力路由策略</span>
+                    <select v-model="enginesForm.tts.preferred_engine">
+                      <option value="auto">智能多级自动优选（远程CosyVoice2 → 火山豆包 → Edge → 本地Kokoro）</option>
+                      <option value="local_offline">纯本地离线直出（0 网络等待 · NAS / 弱网极速稳定推荐）</option>
+                      <option value="edge_neural">微软 Edge Neural 优先（免 Key 神经语音，超时自动回退本地）</option>
+                      <option value="volc_bigtts">火山引擎豆包 BigTTS 优先（超低延迟流式语音，断网回退本地）</option>
+                      <option value="remote_cosyvoice">远程 / 局域网独显 CosyVoice2 优先（离线自动回退本地）</option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>默认副驾音色预设</span>
+                    <select v-model="enginesForm.tts.voice_preset">
+                      <option v-for="vp in enginesForm.tts.voice_presets" :key="vp.id" :value="vp.id">
+                        {{ vp.label }} ({{ vp.id }})
+                      </option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>本地离线 TTS 模型包选择</span>
+                    <select v-model="enginesForm.tts.preferred_offline_model">
+                      <option value="auto">自动优选已安装最佳模型（Kokoro v1.0 优先）</option>
+                      <option
+                        v-for="om in enginesForm.tts.installed_offline_models"
+                        :key="om.id"
+                        :value="om.id"
+                      >
+                        {{ om.label }}
+                      </option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>Edge 在线合成超时熔断阈值 (秒)</span>
+                    <input
+                      v-model.number="enginesForm.tts.edge_timeout_sec"
+                      type="number"
+                      min="0.5"
+                      max="6.0"
+                      step="0.15"
+                    />
+                  </label>
+
+                  <label class="form-field full">
+                    <span>局域网独显主机 CosyVoice2-0.5B / 自定义远程 TTS 接口地址（可选）</span>
+                    <input
+                      v-model.trim="enginesForm.tts.custom_remote_tts_url"
+                      type="text"
+                      placeholder="如 http://192.168.1.100:9880/tts（独显电脑开机自动借力，关机 0.35s 无感回退 NAS 本地 Kokoro）"
+                    />
+                  </label>
+                </div>
+
+                <!-- 火山引擎豆包流式语音 API 参数 -->
+                <div class="divider-line"></div>
+                <div class="form-grid two">
+                  <label class="form-field">
+                    <span>火山豆包语音 AppID（可选）</span>
+                    <input v-model.trim="enginesForm.tts.volc_appid" type="text" placeholder="火山引擎语音合成 AppID" />
+                  </label>
+                  <label class="form-field">
+                    <span>火山豆包音色 ID (Voice Type)</span>
+                    <input
+                      v-model.trim="enginesForm.tts.volc_voice_type"
+                      type="text"
+                      placeholder="如 zh_female_vv_uranus_bigtts"
+                    />
+                  </label>
+                  <div class="form-field">
+                    <div class="field-head-row">
+                      <span>火山豆包 Access Token</span>
+                      <button
+                        v-if="enginesForm.tts.volc_has_token"
+                        type="button"
+                        class="text-danger-btn"
+                        @click="enginesForm.tts.clear_volc_token = true; enginesForm.tts.volc_has_token = false"
+                      >
+                        清空 Token
+                      </button>
+                    </div>
+                    <input
+                      v-model.trim="enginesForm.tts.volc_access_token"
+                      type="password"
+                      autocomplete="off"
+                      :placeholder="
+                        enginesForm.tts.clear_volc_token
+                          ? '保存后将清空已存 Token'
+                          : enginesForm.tts.volc_has_token && enginesForm.tts.volc_token_masked
+                            ? `已存 ${enginesForm.tts.volc_token_masked}（留空保持不变）`
+                            : '粘贴火山语音 Access Token'
+                      "
+                      @input="enginesForm.tts.clear_volc_token = false"
+                    />
+                  </div>
+                  <label class="form-field">
+                    <span>火山集群标识 (Cluster)</span>
+                    <input v-model.trim="enginesForm.tts.volc_cluster" type="text" placeholder="volcano_tts" />
+                  </label>
+                </div>
+
+                <!-- 在线试听与延迟实测栏 -->
+                <div class="divider-line"></div>
+                <div class="vocab-input-bar">
+                  <input
+                    v-model="ttsPreviewText"
+                    type="text"
+                    class="vocab-flex-input"
+                    placeholder="输入一句台词测试当前所选 TTS 引擎速度与音色…"
+                    @keydown.enter="testAndPlayTts"
+                  />
+                  <button
+                    type="button"
+                    class="btn-accent"
+                    :disabled="ttsTestState.testing"
+                    @click="testAndPlayTts"
+                  >
+                    <HudIcon name="volume" :size="14" />
+                    <span>{{ ttsTestState.testing ? '合成中…' : '测速并试听发声' }}</span>
+                  </button>
+                </div>
+                <div
+                  v-if="ttsTestState.text"
+                  class="slot-test-result"
+                  :class="{ ok: ttsTestState.ok, fail: ttsTestState.ok === false }"
+                >
+                  {{ ttsTestState.text }}
+                </div>
+              </section>
+
+              <!-- 分组 B: 语音识别 (ASR) 与车舱前端音频模型热选择 -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>语音识别 (ASR) 与车舱音频模型选择</h3>
+                    <p>切换识别模型量化精度、断句 VAD 与降噪/回声护盾，点击右上角保存即可在线热重载生效</p>
+                  </div>
+                  <div class="chip-list">
+                    <span class="pill-tag" :class="enginesForm.asr.sherpa_ready ? 'emerald' : 'warn-pill'">
+                      SenseVoice: {{ enginesForm.asr.sherpa_ready ? enginesForm.asr.active_precision.toUpperCase() : '未加载' }}
+                    </span>
+                    <span v-if="enginesForm.asr.kws_ready" class="pill-tag cyan">Zipformer 唤醒就绪</span>
+                    <span v-if="enginesForm.asr.speaker_verify_ready" class="pill-tag cyan">3D-Speaker 声纹就绪</span>
+                  </div>
+                </div>
+
+                <div class="form-grid two">
+                  <label class="form-field">
+                    <span>
+                      SenseVoice 离线识别精度
+                      <small v-if="enginesForm.asr.available_precisions.length > 0" class="inline-highlight">
+                        （已安装: {{ enginesForm.asr.available_precisions.join(' / ').toUpperCase() }}）
+                      </small>
+                    </span>
+                    <select v-model="enginesForm.asr.preferred_precision">
+                      <option value="auto">自动优选（有 FP32 优先 FP32，否则 INT8）</option>
+                      <option value="int8">INT8 极速量化（NAS / 车载迷你主机 CPU 速度快一倍，推荐）</option>
+                      <option value="fp32">FP32 全精度（适合大内存桌面开发机）</option>
+                    </select>
+                  </label>
+
+                  <label class="form-field">
+                    <span>后端语音活动检测与打断引擎 (VAD)</span>
+                    <select v-model="enginesForm.asr.preferred_vad_engine">
+                      <option value="auto">自动优选（TEN-VAD 优先，当前: {{ enginesForm.asr.active_vad_engine }}）</option>
+                      <option value="ten_vad">TEN-VAD（256 帧低延迟车规断句）</option>
+                      <option value="silero_vad">Silero-VAD v5（512 帧经典通用断句）</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div class="divider-line"></div>
+
+                <div class="setting-row">
+                  <div class="sr-text">
+                    <span class="sr-title">GTCRN 车舱神经网络风噪 / 胎噪降噪</span>
+                    <span class="sr-desc">高速行车或开窗场景建议开启；安静室内使用 NAS 测试时关闭可再省约 30ms 延迟</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="ui-switch"
+                    :class="{ on: enginesForm.asr.enable_gtcrn_denoiser }"
+                    @click="enginesForm.asr.enable_gtcrn_denoiser = !enginesForm.asr.enable_gtcrn_denoiser"
+                  >
+                    <span class="ui-switch-knob"></span>
+                  </button>
+                </div>
+
+                <div class="divider-line"></div>
+
+                <div class="setting-row">
+                  <div class="sr-text">
+                    <span class="sr-title">3D-Speaker 扬声器外放自回声免疫护盾</span>
+                    <span class="sr-desc">声纹 + 播报文本双模态比对，防止副驾平板外放声音被麦克风拾回触发自问自答</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="ui-switch"
+                    :class="{ on: enginesForm.asr.enable_echo_shield }"
+                    @click="enginesForm.asr.enable_echo_shield = !enginesForm.asr.enable_echo_shield"
+                  >
+                    <span class="ui-switch-knob"></span>
+                  </button>
+                </div>
+              </section>
+
+              <!-- 分组 C: 高德开放平台地图与沿途实时气象 API -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>高德开放平台地图与前方 150km 实时气象 API</h3>
+                    <p>配置 Web 服务 Key 后，支持沿途垭口县城当日实时气温预囤、精确公路导航折线与真实加油站/充电桩/医院检索</p>
+                  </div>
+                  <span class="pill-tag" :class="enginesForm.external_apis.has_amap_key ? 'emerald' : 'warn-pill'">
+                    {{ enginesForm.external_apis.has_amap_key ? '高德实时在线' : '未配置 (使用静态离线库)' }}
+                  </span>
+                </div>
+
+                <div class="vocab-input-bar">
+                  <input
+                    v-model.trim="enginesForm.external_apis.amap_web_key"
+                    type="password"
+                    autocomplete="off"
+                    class="vocab-flex-input"
+                    :placeholder="
+                      enginesForm.external_apis.clear_amap_key
+                        ? '保存后将清空高德 Key'
+                        : enginesForm.external_apis.has_amap_key && enginesForm.external_apis.amap_key_masked
+                          ? `已存密钥 ${enginesForm.external_apis.amap_key_masked}（留空保持不变，粘贴新 Key 覆盖）`
+                          : '粘贴高德开放平台「Web服务」API Key'
+                    "
+                    @input="enginesForm.external_apis.clear_amap_key = false"
+                  />
+                  <button
+                    v-if="enginesForm.external_apis.has_amap_key"
+                    type="button"
+                    class="btn-secondary"
+                    @click="enginesForm.external_apis.clear_amap_key = true; enginesForm.external_apis.has_amap_key = false"
+                  >
+                    <span>清空</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn-secondary"
+                    :disabled="amapTestState.testing"
+                    @click="testAmapKey"
+                  >
+                    <HudIcon name="zap" :size="14" />
+                    <span>{{ amapTestState.testing ? '校验中…' : '测试气象连通' }}</span>
+                  </button>
+                </div>
+
+                <div
+                  v-if="amapTestState.text"
+                  class="slot-test-result"
+                  :class="{ ok: amapTestState.ok, fail: amapTestState.ok === false }"
+                >
+                  {{ amapTestState.text }}
                 </div>
               </section>
             </template>
@@ -2988,6 +4118,89 @@ onUnmounted(() => {
 .sub-panel-foot {
   display: flex;
   justify-content: flex-end;
+}
+
+.sub-panel-foot.gap-row {
+  gap: 10px;
+}
+
+.conn-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.conn-item {
+  background: #090d15;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 11px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 0.15s ease;
+}
+
+.conn-item.editing,
+.conn-item:hover {
+  border-color: rgba(45, 212, 191, 0.45);
+}
+
+.conn-item-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.conn-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13.5px;
+  color: #f8fafc;
+}
+
+.conn-icon {
+  color: #2dd4bf;
+}
+
+.conn-meta-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.conn-meta-line code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: #67e8f9;
+  font-size: 12px;
+}
+
+.conn-models-preview strong {
+  color: #e2e8f0;
+}
+
+.pill-tag.warn-pill {
+  background: rgba(251, 191, 36, 0.18);
+  color: #fde68a;
+}
+
+.btn-test.danger-hover:hover {
+  border-color: #f87171;
+  color: #fca5a5;
+}
+
+.btn-xs {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
 }
 
 .pill-tag {

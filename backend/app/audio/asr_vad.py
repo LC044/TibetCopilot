@@ -75,6 +75,11 @@ class LocalASRVADService:
 
         self.sherpa_ready = False
         self.asr_precision = "none"
+        self.preferred_asr_precision = "auto"  # auto | fp32 | int8
+        self.preferred_vad_engine = "auto"  # auto | ten_vad | silero_vad
+        self.active_vad_engine = "none"
+        self.enable_gtcrn_denoiser = True
+        self.enable_echo_shield = True
         self.silero_vad_ready = False
         self.ten_vad_ready = False
         self.gtcrn_ready = False
@@ -288,6 +293,7 @@ class LocalASRVADService:
                 self._vad_config = s_cfg
                 self._vad_window_size = 512
                 self.silero_vad_ready = True
+                self.active_vad_engine = "silero_vad"
         except Exception:
             self.silero_vad_ready = False
 
@@ -305,9 +311,11 @@ class LocalASRVADService:
                     num_threads=2,
                 )
                 _ = sherpa_onnx.VoiceActivityDetector(t_cfg, buffer_size_in_seconds=20)
-                self._vad_config = t_cfg
-                self._vad_window_size = 256
                 self.ten_vad_ready = True
+                if self.preferred_vad_engine != "silero_vad" or not self.silero_vad_ready:
+                    self._vad_config = t_cfg
+                    self._vad_window_size = 256
+                    self.active_vad_engine = "ten_vad"
         except Exception:
             self.ten_vad_ready = False
 
@@ -342,11 +350,20 @@ class LocalASRVADService:
         # 4. 加载 sherpa-onnx Zipformer 开放词汇语音唤醒器 (KeywordSpotter)
         self.wakeword.init_model()
 
-        # 5. 加载 SenseVoice-Small 离线多语种情绪语音识别 (优先使用 FP32 全精度 model.onnx 提升轻声与清辅音准确率，缺失时回退 int8)
-        model_onnx = self.model_dir / "model.onnx"
-        precision = "fp32"
-        if not model_onnx.exists():
-            model_onnx = self.model_dir / "model.int8.onnx"
+        # 5. 加载 SenseVoice-Small 离线多语种情绪语音识别 (支持按设置偏好热切换 fp32 / int8 / auto)
+        fp32_onnx = self.model_dir / "model.onnx"
+        int8_onnx = self.model_dir / "model.int8.onnx"
+        if self.preferred_asr_precision == "int8" and int8_onnx.exists():
+            model_onnx = int8_onnx
+            precision = "int8"
+        elif self.preferred_asr_precision == "fp32" and fp32_onnx.exists():
+            model_onnx = fp32_onnx
+            precision = "fp32"
+        elif fp32_onnx.exists():
+            model_onnx = fp32_onnx
+            precision = "fp32"
+        else:
+            model_onnx = int8_onnx
             precision = "int8"
         tokens_txt = self.model_dir / "tokens.txt"
 
@@ -357,13 +374,15 @@ class LocalASRVADService:
 
         try:
             threads = min(6, max(2, (os.cpu_count() or 4) // 2))
-            self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            new_rec = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=str(model_onnx),
                 tokens=str(tokens_txt),
                 num_threads=threads,
                 use_itn=True,
                 language="zh",
             )
+            with self._onnx_lock:
+                self._recognizer = new_rec
             self.sherpa_ready = True
             self.asr_precision = precision
             return True
@@ -371,6 +390,50 @@ class LocalASRVADService:
             self.sherpa_ready = False
             self.asr_precision = "none"
             return False
+
+    def get_engine_config_dict(self) -> dict[str, Any]:
+        fp32_ok = bool(self.model_dir and (self.model_dir / "model.onnx").is_file())
+        int8_ok = bool(self.model_dir and (self.model_dir / "model.int8.onnx").is_file())
+        avail_prec: list[str] = []
+        if fp32_ok:
+            avail_prec.append("fp32")
+        if int8_ok:
+            avail_prec.append("int8")
+        return {
+            "sherpa_ready": self.sherpa_ready,
+            "active_precision": self.asr_precision,
+            "preferred_precision": self.preferred_asr_precision,
+            "available_precisions": avail_prec,
+            "preferred_vad_engine": self.preferred_vad_engine,
+            "active_vad_engine": self.active_vad_engine,
+            "silero_vad_ready": self.silero_vad_ready,
+            "ten_vad_ready": self.ten_vad_ready,
+            "gtcrn_ready": self.gtcrn_ready,
+            "enable_gtcrn_denoiser": self.enable_gtcrn_denoiser,
+            "speaker_verify_ready": self.speaker_verify_ready,
+            "enable_echo_shield": self.enable_echo_shield,
+            "kws_ready": self.wakeword.kws_ready,
+        }
+
+    def apply_engine_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        need_reload = False
+        if "preferred_precision" in patch and patch["preferred_precision"] in ("auto", "fp32", "int8"):
+            new_p = str(patch["preferred_precision"])
+            if new_p != self.preferred_asr_precision:
+                self.preferred_asr_precision = new_p
+                need_reload = True
+        if "preferred_vad_engine" in patch and patch["preferred_vad_engine"] in ("auto", "ten_vad", "silero_vad"):
+            new_v = str(patch["preferred_vad_engine"])
+            if new_v != self.preferred_vad_engine:
+                self.preferred_vad_engine = new_v
+                need_reload = True
+        if "enable_gtcrn_denoiser" in patch and patch["enable_gtcrn_denoiser"] is not None:
+            self.enable_gtcrn_denoiser = bool(patch["enable_gtcrn_denoiser"])
+        if "enable_echo_shield" in patch and patch["enable_echo_shield"] is not None:
+            self.enable_echo_shield = bool(patch["enable_echo_shield"])
+        if need_reload:
+            self.init_models()
+        return self.get_engine_config_dict()
 
     @staticmethod
     def _resample_to_16k(samples_f32: np.ndarray, sample_rate: int) -> np.ndarray:
@@ -385,7 +448,7 @@ class LocalASRVADService:
 
     def denoise_16k(self, samples_16k: np.ndarray) -> np.ndarray:
         """运行 GTCRN 神经网络剥离风噪/胎噪/发动机噪声。"""
-        if not self.gtcrn_ready or self._denoiser is None or len(samples_16k) < 1600:
+        if not self.enable_gtcrn_denoiser or not self.gtcrn_ready or self._denoiser is None or len(samples_16k) < 1600:
             return samples_16k
         try:
             with self._onnx_lock:
@@ -485,6 +548,8 @@ class LocalASRVADService:
         2. 文本+声纹联防：若转写文字与最近 28 秒 AI 刚播报的句子高度重合（长句二元组重合 >=70%，或中短句重合 >=62% 且声纹偏像 TTS / 处于外放活跃窗），判定自回声；
         3. 真人短词复述豁免：若真人回答“牦牛火锅”等 2~4 字短词（声纹不像 TTS `tts_voice_sim < 0.42`），绝不误杀！
         """
+        if not self.enable_echo_shield:
+            return False
         now = time.monotonic()
         with self._tts_guard_lock:
             in_active_window = now <= (self._tts_active_until_mono + 4.5)
