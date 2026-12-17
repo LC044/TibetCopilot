@@ -269,6 +269,13 @@ class LLMRouterManager:
                 "api_key": env_bg_key,
                 "model": bg_model,
             },
+            "scout": {
+                "mode": "local_only",
+                "provider_label": "本地离线引擎",
+                "base_url": self.cfg.ollama_base_url.strip() or "http://127.0.0.1:11434/v1",
+                "api_key": "",
+                "model": local_model,
+            },
             "offline": {
                 "base_url": self.cfg.ollama_base_url.strip() or "http://127.0.0.1:11434/v1",
                 "api_key": "ollama",
@@ -285,7 +292,7 @@ class LLMRouterManager:
             if not isinstance(saved, dict):
                 return
             env_seed = self._build_initial_from_env()
-            for slot in ("chat", "vision", "background", "offline"):
+            for slot in ("chat", "vision", "background", "scout", "offline"):
                 s_patch = saved.get(slot)
                 if isinstance(s_patch, dict):
                     # 若之前持久化的 JSON 里未填 API Key，而用户后来直接在 .env 填了新 Key，自动以 .env 新配置为准
@@ -327,6 +334,7 @@ class LLMRouterManager:
             ch = self._state["chat"]
             vi = self._state["vision"]
             bg = self._state["background"]
+            sc = self._state["scout"]
             chat_cloud = ch.get("mode") == "cloud" and _is_valid_key(ch.get("api_key", ""), ch.get("base_url", ""))
             vis_cloud = vi.get("mode") == "custom" and _is_valid_key(
                 vi.get("api_key", "") or (ch.get("api_key", "") if _same_origin_host(vi.get("base_url", ""), ch.get("base_url", "")) else ""),
@@ -336,7 +344,11 @@ class LLMRouterManager:
                 bg.get("api_key", "") or (ch.get("api_key", "") if _same_origin_host(bg.get("base_url", ""), ch.get("base_url", "")) else ""),
                 bg.get("base_url", ""),
             )
-        return bool(chat_cloud or vis_cloud or bg_cloud)
+            sc_cloud = sc.get("mode") == "custom" and _is_valid_key(
+                sc.get("api_key", "") or (ch.get("api_key", "") if _same_origin_host(sc.get("base_url", ""), ch.get("base_url", "")) else ""),
+                sc.get("base_url", ""),
+            )
+        return bool(chat_cloud or vis_cloud or bg_cloud or sc_cloud)
 
     def get_diagnostics_summary(self, ollama_ready: bool, resolved_local_model: str) -> dict[str, Any]:
         """供发车自检模块读取的通用模型就绪摘要（不再硬编码任何单一厂商名称）。"""
@@ -443,6 +455,7 @@ class LLMRouterManager:
             ch = dict(self._state["chat"])
             vi = dict(self._state["vision"])
             bg = dict(self._state["background"])
+            sc = dict(self._state["scout"])
             of = dict(self._state["offline"])
 
         def _sanitize_slot(slot_dict: dict[str, Any]) -> dict[str, Any]:
@@ -459,6 +472,7 @@ class LLMRouterManager:
                 "chat": _sanitize_slot(ch),
                 "vision": _sanitize_slot(vi),
                 "background": _sanitize_slot(bg),
+                "scout": _sanitize_slot(sc),
                 "offline": _sanitize_slot(of),
             },
         }
@@ -470,7 +484,7 @@ class LLMRouterManager:
             return
 
         with self._lock:
-            for slot_name in ("chat", "vision", "background", "offline"):
+            for slot_name in ("chat", "vision", "background", "scout", "offline"):
                 patch = slots_in.get(slot_name)
                 if not isinstance(patch, dict):
                     continue
@@ -643,6 +657,68 @@ class LLMRouterManager:
 
         return None
 
+    def resolve_scout_endpoint(self, network_tier: str = "L1", resolved_local_model: str = "") -> ResolvedLLMEndpoint:
+        """
+        解析第 5 任务槽 `scout`（后台视觉观察哨：超车/跟慢车/急刹看图 + 低频视觉找话题）：
+        - 默认 `local_only` 优先调用本机免费 Ollama 多模态模型（如 `qwen3.5:9b`，零云端费用！）；
+        - 若配置为 `inherit_chat` 或 `custom` 且处于 L1 良好网络，则调用对应云端视觉模型，断网无缝回退本机！
+        """
+        with self._lock:
+            sc = dict(self._state["scout"])
+            ch = dict(self._state["chat"])
+            of = dict(self._state["offline"])
+
+        sc_mode = str(sc.get("mode") or "local_only").strip()
+        if network_tier == "L1" and sc_mode == "inherit_chat":
+            cloud_vis = self.resolve_cloud_endpoint("vision", network_tier="L1")
+            if cloud_vis is not None:
+                return ResolvedLLMEndpoint(
+                    task="scout",
+                    base_url=cloud_vis.base_url,
+                    api_key=cloud_vis.api_key,
+                    model=cloud_vis.model,
+                    provider_label=cloud_vis.provider_label,
+                    is_local=cloud_vis.is_local,
+                    supports_vision=True,
+                    enable_tools=False,
+                    timeout_sec=8.0,
+                )
+        elif network_tier == "L1" and sc_mode == "custom":
+            url = str(sc.get("base_url") or "").strip()
+            key = str(sc.get("api_key") or "").strip()
+            if not key and _same_origin_host(url, str(ch.get("base_url") or "")):
+                key = str(ch.get("api_key") or "").strip()
+            model = str(sc.get("model") or "").strip()
+            if url and model and _is_valid_key(key, url):
+                return ResolvedLLMEndpoint(
+                    task="scout",
+                    base_url=url,
+                    api_key=key or "ollama",
+                    model=model,
+                    provider_label=str(sc.get("provider_label") or _guess_provider_label(url)),
+                    is_local=_is_local_url(url),
+                    supports_vision=True,
+                    enable_tools=False,
+                    timeout_sec=8.0,
+                )
+
+        # 默认本机免费 Ollama 视觉观察哨（可独立指定 qwen3.5:9b / qwen3.5:4b / qwen3.5:2b）
+        loc_url = str(of.get("base_url") or self.cfg.ollama_base_url or "http://127.0.0.1:11434/v1").strip()
+        sc_local_model = str(sc.get("model") or "").strip()
+        if not sc_local_model or (sc_mode == "custom" and not _is_local_url(str(sc.get("base_url") or ""))):
+            sc_local_model = resolved_local_model or str(of.get("model") or "qwen3.5:9b").strip()
+        return ResolvedLLMEndpoint(
+            task="scout",
+            base_url=loc_url,
+            api_key=str(of.get("api_key") or "ollama").strip() or "ollama",
+            model=sc_local_model,
+            provider_label="本地视觉观察哨",
+            is_local=True,
+            supports_vision=True,
+            enable_tools=False,
+            timeout_sec=16.0,
+        )
+
     async def test_slot_connectivity(
         self,
         slot: str,
@@ -683,9 +759,12 @@ class LLMRouterManager:
             of = snap["offline"]
             url = str(of.get("base_url") or self.cfg.ollama_base_url).strip()
             key = str(of.get("api_key") or "ollama").strip() or "ollama"
-            model = str(of.get("model") or resolved_local_model or self.cfg.ollama_text_model).strip()
+            if slot == "scout" and str(target_cfg.get("model") or "").strip():
+                model = str(target_cfg.get("model")).strip()
+            else:
+                model = str(of.get("model") or resolved_local_model or self.cfg.ollama_text_model).strip()
             is_loc = True
-        elif slot in ("vision", "background") and target_cfg.get("mode") == "inherit_chat":
+        elif slot in ("vision", "background", "scout") and target_cfg.get("mode") == "inherit_chat":
             if ch.get("mode") == "local_only":
                 of = snap["offline"]
                 url = str(of.get("base_url") or self.cfg.ollama_base_url).strip()
@@ -700,7 +779,7 @@ class LLMRouterManager:
         else:
             url = str(target_cfg.get("base_url") or "").strip()
             key = str(target_cfg.get("api_key") or "").strip()
-            if not key and slot in ("vision", "background") and _same_origin_host(url, str(ch.get("base_url") or "")):
+            if not key and slot in ("vision", "background", "scout") and _same_origin_host(url, str(ch.get("base_url") or "")):
                 key = str(ch.get("api_key") or "").strip()
             model = str(target_cfg.get("model") or "").strip()
             is_loc = _is_local_url(url)

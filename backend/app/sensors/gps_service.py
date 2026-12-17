@@ -194,12 +194,97 @@ class GPSService:
         self._sim_progress: float = 0.0
         self._hairpin_phase: int = 0
         self._driving_start_ts: float = time.monotonic()
+        self._active_route_scenario: dict[str, Any] | None = None
         self._running = False
         self._task: asyncio.Task[None] | None = None
+
+    def get_scenarios_catalog(self) -> dict[str, str]:
+        catalog: dict[str, str] = {}
+        if self._active_route_scenario and len(self._active_route_scenario.get("waypoints") or []) >= 2:
+            catalog["active_route"] = str(self._active_route_scenario["title"])
+        for k, v in SIM_SCENARIOS.items():
+            catalog[k] = str(v["title"])
+        return catalog
+
+    def sync_active_route(
+        self,
+        trip_title: str,
+        route_nodes: list[dict[str, Any]],
+        polyline: list[list[float]] | None = None,
+        activate: bool = False,
+    ) -> dict[str, Any]:
+        """
+        将任意自定义旅程/全国模板路线动态编译为桌面可倍速试跑的仿真剧本 (`active_route`)：
+        - 自动将路线几何折线与里程碑真实海拔插值对齐，并根据折线转向角动态调节巡航/弯道仿真车速；
+        - 彻底解除桌面仿真器对 G318 单一路线的耦合！
+        """
+        valid_nodes = [
+            n for n in (route_nodes or []) if abs(float(n.get("lat") or 0.0)) > 0.1 and abs(float(n.get("lng") or 0.0)) > 0.1
+        ]
+        poly = [
+            [float(p[0]), float(p[1])]
+            for p in (polyline or [])
+            if len(p) >= 2 and abs(float(p[0])) > 0.1 and abs(float(p[1])) > 0.1
+        ]
+        if len(poly) < 2 and len(valid_nodes) >= 2:
+            poly = [[float(n["lat"]), float(n["lng"])] for n in valid_nodes]
+
+        if len(poly) < 2:
+            return {"ready": False, "waypoint_count": 0}
+
+        # 控制仿真采样点在 24~96 个之间，兼顾弯道还原度与桌面试跑节奏
+        max_pts = 72
+        if len(poly) > max_pts:
+            stride = (len(poly) - 1) / float(max_pts - 1)
+            sampled = [poly[min(len(poly) - 1, int(round(i * stride)))] for i in range(max_pts)]
+        else:
+            sampled = poly
+
+        def _interp_alt(lat_v: float, lng_v: float) -> float:
+            if not valid_nodes:
+                return 500.0
+            best_n = min(
+                valid_nodes,
+                key=lambda n: (float(n["lat"]) - lat_v) ** 2 + (float(n["lng"]) - lng_v) ** 2,
+            )
+            return float(best_n.get("altitude_m") or 500.0)
+
+        wps: list[tuple[float, float, float, float, str | None]] = []
+        for i, (p_lat, p_lng) in enumerate(sampled):
+            alt_v = round(_interp_alt(p_lat, p_lng), 1)
+            spd_v = 64.0
+            if 0 < i < len(sampled) - 1:
+                b_in = compute_bearing_deg(sampled[i - 1][0], sampled[i - 1][1], p_lat, p_lng)
+                b_out = compute_bearing_deg(p_lat, p_lng, sampled[i + 1][0], sampled[i + 1][1])
+                turn_deg = abs((b_out - b_in + 180.0) % 360.0 - 180.0)
+                if turn_deg >= 35.0:
+                    spd_v = 34.0
+                elif alt_v >= 4000:
+                    spd_v = 46.0
+            wps.append((round(p_lat, 6), round(p_lng, 6), alt_v, spd_v, None))
+
+        short_title = (trip_title or "当前规划路线").strip()[:22]
+        self._active_route_scenario = {
+            "title": f"🚗 当前路线试跑 {short_title}",
+            "default_day": self.state.trip_day,
+            "hairpin": False,
+            "waypoints": wps,
+        }
+        if activate and self.state.simulated:
+            self.set_simulation("active_route", speed_multiplier=self._speed_multiplier)
+        return {"ready": True, "waypoint_count": len(wps), "title": self._active_route_scenario["title"]}
 
     def set_trip_day(self, day: int) -> int:
         self.state.trip_day = max(1, min(30, int(day)))
         return self.state.trip_day
+
+    def _resolve_scenario(self, name: str | None = None) -> dict[str, Any]:
+        target = name or self.state.scenario_name
+        if target == "active_route" and self._active_route_scenario:
+            return self._active_route_scenario
+        if target in SIM_SCENARIOS:
+            return SIM_SCENARIOS[target]
+        return SIM_SCENARIOS["zheduoshan"]
 
     def set_simulation(
         self,
@@ -207,19 +292,29 @@ class GPSService:
         speed_multiplier: float = 8.0,
         sync_default_day: bool = False,
     ) -> dict[str, Any]:
-        if scenario in SIM_SCENARIOS:
+        if scenario == "active_route" and self._active_route_scenario:
+            self.state.scenario_name = "active_route"
+            self._sim_progress = 0.0
+            scen_obj = self._active_route_scenario
+        elif scenario in SIM_SCENARIOS:
             self.state.scenario_name = scenario
             self._sim_progress = 0.0
+            scen_obj = SIM_SCENARIOS[scenario]
             if sync_default_day:
-                self.state.trip_day = int(SIM_SCENARIOS[scenario].get("default_day", self.state.trip_day))
+                self.state.trip_day = int(scen_obj.get("default_day", self.state.trip_day))
+        else:
+            scen_obj = self._resolve_scenario()
+
         self._speed_multiplier = max(1.0, min(60.0, speed_multiplier))
         self._last_phone_push_mono = 0.0
         self.state.simulated = True
         self.state.gps_source = "mock_g318"
         self.state.phone_push_age_sec = -1
+        # 切换剧本瞬间立刻对齐首帧坐标海拔，无需苦等下一个 1s tick
+        self.step_simulation_once(tick_sec=0.0)
         return {
             "scenario": self.state.scenario_name,
-            "title": SIM_SCENARIOS[self.state.scenario_name]["title"],
+            "title": scen_obj["title"],
             "speed_multiplier": self._speed_multiplier,
             "trip_day": self.state.trip_day,
         }
@@ -361,6 +456,46 @@ class GPSService:
                 self.state.gps_source = "mock_g318"
             await self._sim_loop()
 
+    def step_simulation_once(self, tick_sec: float = 1.0) -> TelemetrySnapshot:
+        """单步推进当前仿真剧本（支持 active_route 任意自定义路线及 G318 经典险段）。"""
+        scen = self._resolve_scenario()
+        wps = scen["waypoints"]
+        seg_count = max(1, len(wps) - 1)
+        if tick_sec > 0:
+            step = (tick_sec / 45.0) * (self._speed_multiplier / 5.0)
+            self._sim_progress += step
+            if self._sim_progress >= seg_count:
+                self._sim_progress = 0.0
+
+        idx = min(int(self._sim_progress), seg_count - 1)
+        frac = self._sim_progress - idx
+        w0, w1 = wps[idx], wps[min(idx + 1, len(wps) - 1)]
+
+        self.state.lat = round(w0[0] + (w1[0] - w0[0]) * frac, 6)
+        self.state.lng = round(w0[1] + (w1[1] - w0[1]) * frac, 6)
+        self.state.altitude_m = round(w0[2] + (w1[2] - w0[2]) * frac, 1)
+        self.state.speed_kmh = round(w0[3] + (w1[3] - w0[3]) * frac, 1)
+        self.state.satellites = 18 if w1[4] != "L3" else 11
+
+        base_bearing = compute_bearing_deg(w0[0], w0[1], w1[0], w1[1])
+        if scen.get("hairpin"):
+            # 模拟怒江 72 拐“之”字形连续 180° 发卡弯航向摆动
+            self._hairpin_phase += 1
+            swing = 75.0 if (self._hairpin_phase % 2 == 0) else -75.0
+            self.state.heading_deg = round((base_bearing + swing) % 360.0, 1)
+        else:
+            self.state.heading_deg = base_bearing
+
+        if self.state.forced_network_tier is None:
+            self._scenario_net_hint = w1[4] if frac > 0.4 else w0[4]
+        else:
+            self._scenario_net_hint = self.state.forced_network_tier
+
+        elapsed_min = ((time.monotonic() - self._driving_start_ts) / 60.0) * max(1.0, self._speed_multiplier * 0.5)
+        self.state.continuous_driving_min = round(elapsed_min, 1)
+        self._record_history()
+        return self.state
+
     async def _sim_loop(self) -> None:
         tick_sec = 1.0
         while self._running:
@@ -374,41 +509,7 @@ class GPSService:
                 await asyncio.sleep(tick_sec)
                 continue
 
-            scen = SIM_SCENARIOS[self.state.scenario_name]
-            wps = scen["waypoints"]
-            seg_count = len(wps) - 1
-            step = (tick_sec / 45.0) * (self._speed_multiplier / 5.0)
-            self._sim_progress += step
-            if self._sim_progress >= seg_count:
-                self._sim_progress = 0.0
-
-            idx = min(int(self._sim_progress), seg_count - 1)
-            frac = self._sim_progress - idx
-            w0, w1 = wps[idx], wps[idx + 1]
-
-            self.state.lat = round(w0[0] + (w1[0] - w0[0]) * frac, 6)
-            self.state.lng = round(w0[1] + (w1[1] - w0[1]) * frac, 6)
-            self.state.altitude_m = round(w0[2] + (w1[2] - w0[2]) * frac, 1)
-            self.state.speed_kmh = round(w0[3] + (w1[3] - w0[3]) * frac, 1)
-            self.state.satellites = 18 if w1[4] != "L3" else 11
-
-            base_bearing = compute_bearing_deg(w0[0], w0[1], w1[0], w1[1])
-            if scen.get("hairpin"):
-                # 模拟怒江 72 拐“之”字形连续 180° 发卡弯航向摆动
-                self._hairpin_phase += 1
-                swing = 75.0 if (self._hairpin_phase % 2 == 0) else -75.0
-                self.state.heading_deg = round((base_bearing + swing) % 360.0, 1)
-            else:
-                self.state.heading_deg = base_bearing
-
-            if self.state.forced_network_tier is None:
-                self._scenario_net_hint = w1[4] if frac > 0.4 else w0[4]
-            else:
-                self._scenario_net_hint = self.state.forced_network_tier
-
-            elapsed_min = ((time.monotonic() - self._driving_start_ts) / 60.0) * max(1.0, self._speed_multiplier * 0.5)
-            self.state.continuous_driving_min = round(elapsed_min, 1)
-            self._record_history()
+            self.step_simulation_once(tick_sec=tick_sec)
             await asyncio.sleep(tick_sec)
 
     def get_network_hint(self) -> str | None:

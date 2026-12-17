@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import HudIcon from './HudIcon.vue'
+import type { RangeStatusSummary } from '../composables/useCopilotWs'
 
 const props = defineProps<{
   altitudeM: number
@@ -7,20 +9,35 @@ const props = defineProps<{
   speedKmh: number
   drivingMin: number
   distToLhasaKm: number
+  destinationName?: string
+  rangeStatus?: RangeStatusSummary | null
   history: Array<{ time: string; altitude_m: number; speed_kmh: number }>
 }>()
 
 const hypoxiaAlert = computed(() => {
-  if (props.altitudeM >= 4500) return { text: '极高海拔 · 慢呼吸防高反', cls: 'danger' }
-  if (props.altitudeM >= 3600) return { text: '高海拔区 · 留意血氧', cls: 'warn' }
-  return { text: '含氧舒适', cls: 'ok' }
+  if (props.altitudeM >= 4500) return { text: '极高海拔', cls: 'danger', hasAlert: true }
+  if (props.altitudeM >= 3600) return { text: '高海拔区', cls: 'warn', hasAlert: true }
+  if (props.altitudeM >= 3000) return { text: '高原段', cls: 'mild', hasAlert: false }
+  return null
+})
+
+const showRangePill = computed(() => {
+  const rs = props.rangeStatus
+  if (!rs || !rs.configured) return null
+  const km = Math.round(rs.live_remaining_range_km)
+  if (km <= 0) return null
+  return {
+    km,
+    isAlert: rs.is_alert,
+    tip: rs.low_range_warning || '动态剩余续航里程',
+  }
 })
 
 const chartPath = computed(() => {
   const pts = props.history
   if (!pts || pts.length < 2) return { line: '', area: '' }
-  const w = 360
-  const h = 44
+  const w = 400
+  const h = 48
   const alts = pts.map((p) => p.altitude_m)
   const minA = Math.min(...alts) - 100
   const maxA = Math.max(...alts) + 100
@@ -28,7 +45,7 @@ const chartPath = computed(() => {
 
   const coords = pts.map((p, idx) => {
     const x = (idx / (pts.length - 1)) * w
-    const y = h - ((p.altitude_m - minA) / span) * (h - 8) - 4
+    const y = h - ((p.altitude_m - minA) / span) * (h - 10) - 4
     return `${x.toFixed(1)},${y.toFixed(1)}`
   })
   const line = `M ${coords.join(' L ')}`
@@ -38,6 +55,7 @@ const chartPath = computed(() => {
 
 const formattedDriving = computed(() => {
   const m = Math.round(props.drivingMin)
+  if (m <= 0) return ''
   const h = Math.floor(m / 60)
   const rem = m % 60
   return h > 0 ? `${h}h${rem}m` : `${rem}m`
@@ -45,168 +63,252 @@ const formattedDriving = computed(() => {
 </script>
 
 <template>
-  <div class="telemetry-card">
-    <div class="alt-main">
-      <div class="alt-block">
-        <div class="label-row">
-          <span class="card-label">实时海拔</span>
-          <span class="hypoxia-tag" :class="hypoxiaAlert.cls">{{ hypoxiaAlert.text }}</span>
-          <span v-if="climb30m > 40" class="climb-tag">↑{{ Math.round(climb30m) }}m</span>
-        </div>
-        <div class="alt-number tabular-nums">
-          {{ Math.round(altitudeM).toLocaleString() }}<span class="unit">m</span>
+  <div class="telemetry-card tabular-nums">
+    <div class="hud-gauges">
+      <!-- 1. 车速：第一视觉巨字 -->
+      <div class="gauge-col">
+        <span class="g-label">实时车速</span>
+        <div class="g-big">
+          {{ Math.round(speedKmh) }}<span class="g-unit">km/h</span>
         </div>
       </div>
 
-      <div class="metrics-row tabular-nums">
-        <div class="metric-item">
-          <span class="m-label">车速</span>
-          <span class="m-val">{{ Math.round(speedKmh) }}<small>km/h</small></span>
+      <div class="g-divider"></div>
+
+      <!-- 2. 海拔：高原核心巨字 -->
+      <div class="gauge-col">
+        <div class="g-label-row">
+          <span class="g-label">当前海拔</span>
+          <span v-if="hypoxiaAlert" class="hypoxia-tag" :class="hypoxiaAlert.cls">
+            <HudIcon v-if="hypoxiaAlert.hasAlert" name="alert" :size="12" />
+            <span>{{ hypoxiaAlert.text }}</span>
+          </span>
+          <span v-if="climb30m > 40" class="climb-tag">↑{{ Math.round(climb30m) }}m</span>
         </div>
-        <div class="metric-divider"></div>
-        <div class="metric-item">
-          <span class="m-label">距拉萨</span>
-          <span class="m-val">{{ Math.round(distToLhasaKm) }}<small>km</small></span>
+        <div class="g-big cyan">
+          {{ Math.round(altitudeM).toLocaleString() }}<span class="g-unit">m</span>
         </div>
-        <div class="metric-divider"></div>
-        <div class="metric-item">
-          <span class="m-label">已驾驶</span>
-          <span class="m-val" :class="{ fatigue: drivingMin >= 90 }">{{ formattedDriving }}</span>
+      </div>
+
+      <div class="g-divider"></div>
+
+      <!-- 3. 距终点 + 续航/疲劳提示 -->
+      <div class="gauge-col dest-col">
+        <div class="g-label-row">
+          <span class="g-label">距{{ destinationName || '终点' }}</span>
+          <span
+            v-if="formattedDriving"
+            class="drive-tag"
+            :class="{ fatigue: drivingMin >= 90 }"
+          >
+            <HudIcon v-if="drivingMin >= 90" name="alert" :size="11" />
+            <span>已驾 {{ formattedDriving }}</span>
+          </span>
         </div>
+        <div class="g-mid">
+          {{ Math.round(distToLhasaKm) }}<span class="g-unit-sm">km</span>
+        </div>
+        <span
+          v-if="showRangePill"
+          class="range-tag"
+          :class="{ alert: showRangePill.isAlert }"
+          :title="showRangePill.tip"
+        >
+          <HudIcon :name="showRangePill.isAlert ? 'alert' : 'fuel'" :size="12" />
+          <span>续航 {{ showRangePill.km }}km</span>
+        </span>
       </div>
     </div>
 
-    <svg v-if="chartPath.line" viewBox="0 0 360 44" class="alt-chart" preserveAspectRatio="none">
+    <!-- 底层微光海拔趋势线 -->
+    <svg v-if="chartPath.line" viewBox="0 0 400 48" class="alt-chart-bg" preserveAspectRatio="none">
       <defs>
         <linearGradient id="altAreaGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.28" />
+          <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.24" />
           <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0.0" />
         </linearGradient>
       </defs>
       <path :d="chartPath.area" fill="url(#altAreaGrad)" />
-      <path :d="chartPath.line" fill="none" stroke="#2dd4bf" stroke-width="2" />
+      <path :d="chartPath.line" fill="none" stroke="#2dd4bf" stroke-opacity="0.5" stroke-width="2" />
     </svg>
   </div>
 </template>
 
 <style scoped>
 .telemetry-card {
+  position: relative;
+  overflow: hidden;
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
-  border-radius: 16px;
-  padding: 13px 16px 10px;
+  border-radius: 18px;
+  padding: 18px 24px 20px;
+  flex: 0.92;
+  min-height: 136px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  justify-content: center;
 }
 
-.alt-main {
-  display: flex;
-  justify-content: space-between;
+.hud-gauges {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 1fr auto 1.25fr auto 1.05fr;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 20px;
 }
 
-.label-row {
+.gauge-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dest-col {
+  align-items: flex-end;
+  text-align: right;
+}
+
+.g-divider {
+  width: 1px;
+  height: 58px;
+  background: var(--border-subtle);
+}
+
+.g-label-row {
   display: flex;
   align-items: center;
   gap: 7px;
+  flex-wrap: wrap;
 }
 
-.card-label {
-  font-size: 12px;
+.dest-col .g-label-row {
+  justify-content: flex-end;
+}
+
+.g-label {
+  font-size: 13.5px;
+  font-weight: 700;
   color: var(--text-secondary);
+  letter-spacing: 0.5px;
+}
+
+.g-big {
+  font-size: 58px;
+  font-weight: 900;
+  line-height: 1.02;
+  color: #f8fafc;
+  letter-spacing: -1.8px;
+  white-space: nowrap;
+}
+
+.g-big.cyan {
+  color: #e2f8f5;
+}
+
+.g-unit {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  margin-left: 5px;
+  letter-spacing: 0;
+}
+
+.g-big.cyan .g-unit {
+  color: var(--accent-cyan);
+}
+
+.g-mid {
+  font-size: 42px;
+  font-weight: 800;
+  line-height: 1.08;
+  color: #f1f5f9;
+  letter-spacing: -1px;
+  white-space: nowrap;
+}
+
+.g-unit-sm {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-left: 4px;
 }
 
 .climb-tag {
-  font-size: 11px;
+  font-size: 12px;
+  font-weight: 800;
   color: var(--accent-blue);
 }
 
 .hypoxia-tag {
-  font-size: 11px;
-  padding: 1px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 800;
+  padding: 2px 9px;
   border-radius: 99px;
 }
 
-.hypoxia-tag.ok {
-  background: rgba(52, 211, 153, 0.12);
-  color: var(--accent-emerald);
+.hypoxia-tag.mild {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
 }
 
 .hypoxia-tag.warn {
-  background: rgba(251, 191, 36, 0.16);
+  background: rgba(251, 191, 36, 0.18);
   color: var(--accent-amber);
 }
 
 .hypoxia-tag.danger {
-  background: rgba(248, 113, 113, 0.22);
-  color: #fca5a5;
+  background: rgba(248, 113, 113, 0.24);
+  color: #fecaca;
 }
 
-.alt-number {
-  font-size: 40px;
-  font-weight: 800;
-  line-height: 1.08;
-  color: #f8fafc;
-  letter-spacing: -1px;
-  margin-top: 2px;
-}
-
-.unit {
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--accent-cyan);
-  margin-left: 3px;
-}
-
-.metrics-row {
-  display: flex;
+.drive-tag {
+  display: inline-flex;
   align-items: center;
-  gap: 14px;
-  background: rgba(20, 28, 43, 0.65);
-  border: 1px solid var(--border-subtle);
-  border-radius: 12px;
-  padding: 8px 14px;
-}
-
-.metric-item {
-  display: flex;
-  flex-direction: column;
-}
-
-.metric-divider {
-  width: 1px;
-  height: 24px;
-  background: var(--border-subtle);
-}
-
-.m-label {
-  font-size: 11px;
-  color: var(--text-secondary);
-}
-
-.m-val {
-  font-size: 18px;
+  gap: 4px;
+  font-size: 12px;
   font-weight: 700;
-  color: #f1f5f9;
-  margin-top: 1px;
+  color: #94a3b8;
 }
 
-.m-val.fatigue {
-  color: var(--accent-amber);
+.drive-tag.fatigue {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.18);
+  padding: 2px 8px;
+  border-radius: 99px;
 }
 
-.m-val small {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-secondary);
-  margin-left: 2px;
+.range-tag {
+  margin-top: 3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  padding: 2px 10px;
+  border-radius: 99px;
+  background: rgba(34, 211, 238, 0.14);
+  color: #67e8f9;
+  font-weight: 700;
 }
 
-.alt-chart {
+.range-tag.alert {
+  background: rgba(248, 113, 113, 0.24);
+  color: #fecaca;
+  border: 1px solid rgba(248, 113, 113, 0.55);
+}
+
+.alt-chart-bg {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
   width: 100%;
-  height: 36px;
+  height: 44px;
+  pointer-events: none;
+  z-index: 0;
 }
 </style>

@@ -13,6 +13,7 @@ export type AvatarModelId =
   | 'moss_core'
 
 export type VoiceChoiceId = 'xiaoyi' | 'xiaoxiao' | 'xiaoni' | 'yunxi' | 'yunjian' | 'moss'
+export type GestureName = 'greeting' | 'special'
 
 export interface AvatarPreset {
   id: AvatarModelId
@@ -195,8 +196,6 @@ import type { MouthVowels } from '../composables/useCopilotWs'
 
 ;(window as any).PIXI = PIXI
 Live2DModel.registerTicker(PIXI.Ticker)
-
-export type GestureName = 'greeting' | 'special'
 
 const props = defineProps<{
   avatarId: Exclude<AvatarModelId, 'moss_core'>

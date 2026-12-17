@@ -11,18 +11,21 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import mimetypes
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 # 修复 Windows 注册表默认将 .mjs 识别为 text/plain 导致浏览器拒绝加载 ONNX Runtime Web ES Module 的问题
 mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("text/javascript", ".js")
 mimetypes.add_type("application/wasm", ".wasm")
 
-from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -33,6 +36,7 @@ from .brain import (
     AttentionGatekeeper,
     FastBrain,
     LLMRouterManager,
+    ManeuverAndVisionScout,
     PriorityTier,
     SlowBrain,
     build_instant_filler,
@@ -44,11 +48,18 @@ from .mcp_g318 import create_g318_mcp_server
 from .memory import (
     CapsuleService,
     MemoryRecallEngine,
+    TimelineService,
     WorkingMemory,
     ensure_agent_v2_schema,
     get_or_set_trip_day,
 )
-from .roadbook import RoadbookRepository
+from .roadbook import (
+    BlackboxArchiver,
+    ExpenseAndRangeService,
+    RoadbookRepository,
+    TimelapseReelAndImportService,
+    TripManager,
+)
 from .sensors import SIM_SCENARIOS, CameraRigService, GPSService
 from .tts import TTSRouter
 
@@ -95,10 +106,109 @@ class VoiceprintToggleRequest(BaseModel):
     enabled: bool
 
 
+class WakewordConfigRequest(BaseModel):
+    enabled: bool | None = None
+    follow_avatar: bool | None = None
+    custom_keywords: list[str] | str | None = None
+    awake_window_sec: float | None = None
+    sensitivity: str | None = None
+    action: str | None = None  # "wake" | "standby" | None
+
+
+class TTSLexiconRequest(BaseModel):
+    entries: dict[str, str]
+    preview: bool = False
+    preview_text: str = ""
+
+
+class ASRVocabUpdateRequest(BaseModel):
+    raw_text: str = ""
+    hotwords: list[str] | None = None
+    replacements: dict[str, str] | None = None
+    auto_route_hotwords: bool | None = None
+
+
+class ASRVocabTestRequest(BaseModel):
+    text: str
+
+
 class LLMTestRequest(BaseModel):
     slot: str = "chat"
     draft_slot: dict[str, Any] | None = None
     draft_slots: dict[str, Any] | None = None
+
+
+class TripCreateRequest(BaseModel):
+    trip_title: str
+    origin_name: str = "西安"
+    destination_name: str = "拉萨"
+    vehicle_name: str = "我的自驾座驾"
+    template_id: str = ""
+    started_date: str | None = None
+    custom_persona_prompt: str = ""
+    custom_guide_doc: str = ""
+
+
+class TripSwitchRequest(BaseModel):
+    trip_id: str
+
+
+class TripTemplateRequest(BaseModel):
+    template_id: str
+
+
+class TripResetRequest(BaseModel):
+    started_date: str | None = None
+    clear_companion_facts: bool = False
+
+
+class CapsulePatchRequest(BaseModel):
+    user_raw_text: str | None = None
+    nearest_milestone: str | None = None
+    tags: str | None = None
+
+
+class CustomTriggerCreateRequest(BaseModel):
+    trigger_kind: str = "delay_minutes"
+    remind_message: str
+    delay_minutes: float = 15.0
+    clock_hhmm: str = ""
+    target_place: str = ""
+    radius_km: float = 15.0
+    altitude_threshold_m: float = 0.0
+    altitude_direction: str = "above"
+
+
+class ScoutDemoRequest(BaseModel):
+    kind: str = "slow_car"
+
+
+class SimVideoSourceRequest(BaseModel):
+    slot: str = "front"
+    video_path: str = ""
+    speed_multiplier: float = 1.0
+    start_sec: float = 0.0
+    loop: bool = True
+    reset_scout_memory: bool = True
+
+
+class ExpenseCreateRequest(BaseModel):
+    category: str = "other"
+    amount_cny: float = 0.0
+    title: str = ""
+    note: str = ""
+    trip_day: int | None = None
+    remaining_range_km: float | None = None
+
+
+class RangeUpdateRequest(BaseModel):
+    remaining_range_km: float
+    full_range_km: float | None = None
+
+
+class TimelapseSynthesizeRequest(BaseModel):
+    trip_day: int | None = None
+    fps: int = 10
 
 
 class CopilotOrchestrator:
@@ -111,13 +221,34 @@ class CopilotOrchestrator:
 
             build_database(settings.db_path)
 
-        initial_day = ensure_agent_v2_schema(settings.db_path, settings.trip_id)
+        self.trip_manager = TripManager(settings.db_path, settings.trips_dir, amap_key=settings.amap_web_key)
+        self.archiver = BlackboxArchiver(settings.db_path, settings.trips_dir)
+        self.active_trip_id = self.trip_manager.get_active_trip_id(settings.trip_id)
+        initial_day = ensure_agent_v2_schema(settings.db_path, self.active_trip_id)
+        self._cached_trip_profile = self.trip_manager.get_trip_profile(self.active_trip_id)
 
-        self.roadbook = RoadbookRepository(settings.db_path, amap_key=settings.amap_web_key)
-        self.blackboard = WorldStateBlackboard(trip_id=settings.trip_id, trip_day=initial_day)
-        self.working_memory = WorkingMemory(settings.db_path, settings.trip_id)
-        self.capsules = CapsuleService(settings.db_path, settings.trip_id, settings.journals_dir)
-        self.recall = MemoryRecallEngine(settings.db_path, settings.trip_id)
+        self.roadbook = RoadbookRepository(
+            settings.db_path,
+            amap_key=settings.amap_web_key,
+            active_trip_id=self.active_trip_id,
+        )
+        self.roadbook.sync_g318_winter_seed_if_outdated(ROOT_DIR)
+        self.roadbook.sync_trip_mode(
+            self._cached_trip_profile["trip_id"],
+            self._cached_trip_profile["route_mode"],
+            self._cached_trip_profile["destination_name"],
+        )
+        self.blackboard = WorldStateBlackboard(
+            trip_id=self.active_trip_id,
+            trip_day=initial_day,
+            destination_name=self._cached_trip_profile["destination_name"],
+        )
+        self.working_memory = WorkingMemory(settings.db_path, self.active_trip_id)
+        self.capsules = CapsuleService(settings.db_path, self.active_trip_id, settings.journals_dir)
+        self.recall = MemoryRecallEngine(settings.db_path, self.active_trip_id)
+        self.timeline = TimelineService(settings.db_path, self.active_trip_id)
+        self.ledger = ExpenseAndRangeService(settings.db_path)
+        self.media_studio = TimelapseReelAndImportService(settings.db_path, settings.trips_dir)
 
         self.gps = GPSService(
             run_mode=settings.run_mode,
@@ -138,6 +269,7 @@ class CopilotOrchestrator:
             custom_remote_tts_url=settings.custom_remote_tts_url,
             sherpa_tts_dir=settings.sherpa_tts_model_dir,
             voice_preset=settings.edge_tts_voice_preset,
+            lexicon_path=settings.tts_lexicon_path,
         )
         self.asr_vad = LocalASRVADService(
             model_dir=settings.sherpa_asr_model_dir,
@@ -146,6 +278,9 @@ class CopilotOrchestrator:
             gtcrn_path=settings.gtcrn_denoiser_model_path,
             speaker_model_path=settings.speaker_embedding_model_path,
             voiceprint_store_path=settings.voiceprint_path,
+            kws_model_dir=settings.sherpa_kws_model_dir,
+            wakeword_store_path=settings.wakeword_config_path,
+            asr_vocab_path=settings.asr_vocab_path,
             mic_device_name=settings.mic_device_name,
             run_mode=settings.run_mode,
         )
@@ -155,7 +290,11 @@ class CopilotOrchestrator:
             roadbook=self.roadbook,
             recall_engine=self.recall,
             on_dispatch=self._handle_proactive_dispatch,
+            timeline_service=self.timeline,
+            ledger_service=self.ledger,
+            is_moss_fn=self.is_moss_active,
         )
+        self.gatekeeper.proactivity_level = self._cached_trip_profile["proactivity_level"]
         self.llm_router = LLMRouterManager(settings)
         self.fast_brain = FastBrain(
             cfg=settings,
@@ -175,14 +314,28 @@ class CopilotOrchestrator:
             resolve_local_model=self.fast_brain.ensure_local_ollama,
             llm_router=self.llm_router,
         )
+        self.vision_scout = ManeuverAndVisionScout(
+            cfg=settings,
+            blackboard=self.blackboard,
+            camera_rig=self.camera_rig,
+            llm_router=self.llm_router,
+            timeline_service=self.timeline,
+            resolve_local_model=self.fast_brain.ensure_local_ollama,
+            on_proactive_speak=self._handle_proactive_dispatch,
+            is_busy_fn=lambda: self.copilot_status != "idle",
+            gatekeeper=self.gatekeeper,
+            on_visual_snapshot=self._handle_scout_snapshot,
+            is_moss_fn=self.is_moss_active,
+        )
 
         # 挂载标准 MCP Server 实例 (支持 Open-LLM-VTuber / 外部 MCP 客户端与进程内双模复用)
         self.mcp_server = create_g318_mcp_server(self)
 
-        # 绑定端侧语音生命周期：t=0ms 开口锁帧 + >250ms 毫秒级打断 + 说完转字
+        # 绑定端侧语音生命周期：t=0ms 开口锁帧 + >250ms 毫秒级打断 + 唤醒应答 + 说完转字
         self.asr_vad.on_speech_onset = self.handle_speech_onset
         self.asr_vad.on_barge_in = self.interrupt_speaking
         self.asr_vad.on_utterance = self._handle_mic_utterance
+        self.asr_vad.on_wake_event = self._handle_wake_event
 
         self.clients: set[WebSocket] = set()
         self.copilot_status: str = "idle"
@@ -199,6 +352,7 @@ class CopilotOrchestrator:
         self._started: bool = False
         self._log_counter = 0
 
+        self._sync_wakeword_avatar_context()
         self._sync_blackboard()
 
     async def startup(self) -> None:
@@ -212,14 +366,19 @@ class CopilotOrchestrator:
             from build_g318_roadbook import build_database  # type: ignore
 
             build_database(settings.db_path)
-        ensure_agent_v2_schema(settings.db_path, settings.trip_id)
+        ensure_agent_v2_schema(settings.db_path, self.active_trip_id)
 
         await self.gps.start()
         await self.camera_rig.start()
         await self.fast_brain.start_network_probe(self.gps.get_network_hint)
         await self.asr_vad.start_mic_listener()
+        self._sync_wakeword_avatar_context()
+        asyncio.create_task(self.tts.ensure_local_cosyvoice_service(ROOT_DIR))
         asyncio.create_task(self.tts.probe_edge_availability())
+        self._refresh_trip_profile_cache()
         self._sync_blackboard()
+        asyncio.create_task(self.trip_manager.compute_and_cache_driving_route(self.active_trip_id))
+        await self.maybe_auto_rollover_calendar_day()
         await self.slow_brain.start()
         await self.gatekeeper.start()
         self._telemetry_task = asyncio.create_task(self._telemetry_broadcast_loop())
@@ -235,14 +394,94 @@ class CopilotOrchestrator:
         await self.gatekeeper.stop()
         await self.slow_brain.stop()
         await self.asr_vad.stop()
+        self.tts.stop_managed_cosyvoice()
         await self.fast_brain.stop()
         await self.camera_rig.stop()
         await self.gps.stop()
 
+    def _sync_gps_active_route(self, activate: bool = False) -> dict[str, Any]:
+        """将当前激活旅程的里程碑与规划折线同步编译进桌面仿真器 `active_route` 剧本。"""
+        prof = self._cached_trip_profile
+        if prof["route_mode"] == "custom" and prof.get("custom_milestones"):
+            nodes = prof["custom_milestones"]
+        else:
+            from .memory import connect_memory_db
+
+            with connect_memory_db(settings.db_path) as conn:
+                try:
+                    nodes = [dict(r) for r in conn.execute("SELECT * FROM milestones ORDER BY route_order ASC").fetchall()]
+                except Exception:
+                    nodes = []
+        if hasattr(self, "asr_vad"):
+            self.asr_vad.vocab.sync_route_context_terms(
+                [str(n.get("name") or "") for n in nodes],
+                str(prof.get("vehicle_name") or ""),
+            )
+        geom = self.trip_manager.get_cached_route_geometry(self.active_trip_id, fallback_nodes=nodes)
+        return self.gps.sync_active_route(
+            trip_title=str(prof.get("trip_title") or ""),
+            route_nodes=nodes,
+            polyline=geom.get("polyline") or [],
+            activate=activate,
+        )
+
+    def _refresh_trip_profile_cache(self) -> dict[str, Any]:
+        prof = self.trip_manager.get_trip_profile(self.active_trip_id)
+        self._cached_trip_profile = prof
+        self.gatekeeper.proactivity_level = prof["proactivity_level"]
+        self.blackboard.destination_name = prof["destination_name"]
+        self.roadbook.sync_trip_mode(prof["trip_id"], prof["route_mode"], prof["destination_name"])
+        self._sync_gps_active_route(activate=False)
+        return prof
+
+    def switch_active_trip_context(self, new_trip_id: str) -> dict[str, Any]:
+        clean_tid = self.trip_manager.set_active_trip_id(new_trip_id)
+        self.active_trip_id = clean_tid
+        self.roadbook.active_trip_id = clean_tid
+        self.blackboard.trip_id = clean_tid
+        self.working_memory.trip_id = clean_tid
+        self.working_memory.restore_recent_from_db()
+        self.capsules.trip_id = clean_tid
+        self.recall.trip_id = clean_tid
+        self.timeline.trip_id = clean_tid
+        prof = self._refresh_trip_profile_cache()
+        self.blackboard.trip_day = int(prof["current_day"])
+        self.gps.set_trip_day(int(prof["current_day"]))
+        self._sync_blackboard()
+        return prof
+
+    async def maybe_auto_rollover_calendar_day(self, today_override: str | None = None) -> dict[str, Any] | None:
+        expected_day = self.trip_manager.check_calendar_rollover_needed(self.active_trip_id, today_override=today_override)
+        if expected_day is None:
+            return None
+        res = await self.advance_trip_day(target_day=expected_day)
+        loc_nm = (
+            self.blackboard.nearest_milestone["name"]
+            if self.blackboard.nearest_milestone
+            else self.blackboard.current_section
+        )
+        self.timeline.record_event(
+            trip_day=expected_day,
+            event_type="departure",
+            title=f"🌅 自然日自动跨入 Day {expected_day}",
+            summary=f"已自动结算昨日编年史并切入 Day {expected_day}",
+            location_name=loc_nm,
+            lat=self.blackboard.lat,
+            lng=self.blackboard.lng,
+            altitude_m=self.blackboard.altitude_m,
+            speed_kmh=self.blackboard.speed_kmh,
+        )
+        self._refresh_trip_profile_cache()
+        return res
+
     def _sync_blackboard(self) -> dict[str, Any]:
         tel = self.gps.state.to_dict()
         route_ctx = self.roadbook.get_route_context(tel["lat"], tel["lng"], tel["altitude_m"])
-        climb_30m = self.roadbook.get_altitude_climb_30m(tel["altitude_m"])
+        climb_30m = self.roadbook.get_altitude_climb_30m(
+            tel["altitude_m"],
+            trip_id=self.active_trip_id,
+            is_simulated=bool(tel.get("simulated", False)),
+        )
         self.blackboard.update_from_sensors(
             telemetry=tel,
             route_ctx=route_ctx,
@@ -268,9 +507,34 @@ class CopilotOrchestrator:
         for ws in stale:
             self.clients.discard(ws)
 
+    def _resolve_next_supply_hint(self) -> tuple[float | None, str]:
+        if self.blackboard.nearest_gas and self.blackboard.nearest_gas.get("direct_dist_km") is not None:
+            return (
+                float(self.blackboard.nearest_gas["direct_dist_km"]),
+                str(self.blackboard.nearest_gas.get("name") or "前方加油站"),
+            )
+        sup_node = next(
+            (m for m in self.blackboard.ahead_milestones if m.get("category") in ("supply", "city")),
+            None,
+        )
+        if sup_node and sup_node.get("direct_dist_km") is not None:
+            return (float(sup_node["direct_dist_km"]), str(sup_node.get("name") or "前方补给点"))
+        return (None, "")
+
+    def get_live_ledger_summary(self, current_driven_km: float | None = None) -> dict[str, Any]:
+        sup_km, sup_name = self._resolve_next_supply_hint()
+        return self.ledger.get_ledger_and_range_summary(
+            trip_id=self.active_trip_id,
+            current_driven_km=current_driven_km,
+            next_supply_km=sup_km,
+            next_supply_name=sup_name,
+        )
+
     def build_hud_state(self) -> dict[str, Any]:
         route_ctx = self._sync_blackboard()
         tel = self.gps.state.to_dict()
+        prof = self._cached_trip_profile
+        range_status = self.get_live_ledger_summary()["range_status"]
         return {
             "type": "telemetry_tick",
             "copilot_status": self.copilot_status,
@@ -281,20 +545,52 @@ class CopilotOrchestrator:
             "personality": self.companion_personality,
             "voice_preset": self.tts.voice_preset,
             "auto_moss_hazard": self.auto_moss_hazard,
+            "trip_profile": {
+                "trip_id": prof["trip_id"],
+                "trip_title": prof["trip_title"],
+                "origin_name": prof["origin_name"],
+                "destination_name": prof["destination_name"],
+                "vehicle_name": prof["vehicle_name"],
+                "started_date": prof["started_date"],
+                "current_day": self.blackboard.trip_day,
+                "auto_day_rollover": prof["auto_day_rollover"],
+                "route_mode": prof["route_mode"],
+                "route_summary": prof["route_summary"],
+                "proactivity_level": prof["proactivity_level"],
+                "timelapse_interval_sec": prof["timelapse_interval_sec"],
+                "timelapse_min_free_gb": prof.get("timelapse_min_free_gb", 2.0),
+                "timelapse_skip_dark": prof.get("timelapse_skip_dark", True),
+                "timelapse_camera_mode": prof.get("timelapse_camera_mode", "front"),
+                "gps_dense_interval_sec": prof["gps_dense_interval_sec"],
+                "enable_vision_scout": prof["enable_vision_scout"],
+                "archive_dir": prof["archive_dir"],
+                "custom_guide_chars": prof["custom_guide_chars"],
+                "corridor_pois": prof.get("corridor_pois", {"total_pois": 0, "amap_online_pois": 0, "by_type": {}}),
+            },
+            "archive_stats": self.archiver.get_archive_stats(
+                self.active_trip_id,
+                self.blackboard.trip_day,
+                prof["archive_dir"],
+            ),
+            "range_status": range_status,
+            "scout_report": self.vision_scout.last_scout_report,
+            "video_replay": self.camera_rig.get_video_replay_status(),
             "telemetry": tel,
             "climb_30m": self.blackboard.climb_30m_m,
             "route_context": route_ctx,
             "blackboard": self.blackboard.to_hud_dict(),
             "altitude_history": self.gps.altitude_history[-45:],
-            "scenarios": {k: v["title"] for k, v in SIM_SCENARIOS.items()},
+            "scenarios": self.gps.get_scenarios_catalog(),
             "preflight": build_preflight_report(self, port=self._active_http_port),
             "voiceprint": self.asr_vad.get_voiceprint_status(),
+            "wakeword": self.asr_vad.wakeword.get_status(),
             "capabilities": {
                 "volc_doubao_tts": self.tts.volc_configured,
                 "cloud_deepseek": self.fast_brain.cloud_llm_configured,
                 "cloud_vlm": self.fast_brain.cloud_vlm_configured,
                 "local_ollama_qwen35": self.fast_brain.ollama_ready,
                 "local_sherpa_asr": self.asr_vad.sherpa_ready,
+                "local_sherpa_kws": self.asr_vad.kws_ready,
                 "local_silero_vad": self.asr_vad.silero_vad_ready,
                 "local_ten_vad": self.asr_vad.ten_vad_ready,
                 "local_gtcrn_denoiser": self.asr_vad.gtcrn_ready,
@@ -305,33 +601,77 @@ class CopilotOrchestrator:
         }
 
     def build_memory_overview(self) -> dict[str, Any]:
+        prof = self._refresh_trip_profile_cache()
         return {
-            "trip_id": settings.trip_id,
+            "trip_id": self.active_trip_id,
             "trip_day": self.blackboard.trip_day,
+            "trip_profile": prof,
             "chronicles": self.recall.list_chronicles(),
-            "capsules": self.capsules.list_capsules(limit=12),
+            "capsules": self.capsules.list_capsules(limit=24),
+            "timeline_events": self.timeline.list_events(trip_day=self.blackboard.trip_day, limit=40),
+            "custom_triggers": self.gatekeeper.list_custom_triggers(self.active_trip_id, include_fired=False),
             "companion_memories": self.recall.list_companion_memories(),
             "prefetched_brief": self.blackboard.prefetched_brief,
+            "archive_stats": self.archiver.get_archive_stats(
+                self.active_trip_id,
+                self.blackboard.trip_day,
+                prof["archive_dir"],
+            ),
+            "ledger_summary": self.get_live_ledger_summary(),
+            "timelapse_videos": self.media_studio.list_videos(self.active_trip_id),
         }
 
     async def _telemetry_broadcast_loop(self) -> None:
         while True:
+            self._log_counter += 1
+            if self._log_counter % 15 == 0:
+                self._refresh_trip_profile_cache()
+            if self._log_counter % 45 == 0:
+                await self.maybe_auto_rollover_calendar_day()
+
+            prof = self._cached_trip_profile
+            tel_dict = self.gps.state.to_dict()
+
+            # 1. 高密自适应 GPS 轨迹归档 (弯道1s / 巡航2.5s / 停车3min自动休眠)
+            self.archiver.maybe_log_dense_gps(
+                trip_id=self.active_trip_id,
+                telemetry=tel_dict,
+                network_tier=self.fast_brain.network_tier,
+                dense_interval_sec=float(prof["gps_dense_interval_sec"]),
+            )
+
+            # 2. 后台静默延时拍照归档 (0 大模型 Token 消耗)
+            nearest_place = (
+                self.blackboard.nearest_milestone["name"]
+                if self.blackboard.nearest_milestone
+                else self.blackboard.current_section
+            )
+            await self.archiver.maybe_capture_timelapse(
+                trip_id=self.active_trip_id,
+                trip_day=self.blackboard.trip_day,
+                camera_rig=self.camera_rig,
+                telemetry=tel_dict,
+                nearest_place=nearest_place,
+                archive_dir_override=str(prof["archive_dir"]),
+                interval_sec=int(prof["timelapse_interval_sec"]),
+                skip_dark_frames=bool(prof.get("timelapse_skip_dark", True)),
+                no_photo_zone=bool(self.blackboard.no_photo_zone),
+                min_free_gb=float(prof.get("timelapse_min_free_gb", 2.0)),
+                camera_mode=str(prof.get("timelapse_camera_mode", "front")),
+            )
+
+            # 3. 车速动力学 + 任务 5 后台视觉观察哨联动检测
+            asyncio.create_task(
+                self.vision_scout.on_telemetry_tick(
+                    telemetry=tel_dict,
+                    enable_vision_scout=bool(prof["enable_vision_scout"]),
+                    proactivity_level=str(prof["proactivity_level"]),
+                )
+            )
+
             state_msg = self.build_hud_state()
             await self.broadcast(state_msg)
-
-            self._log_counter += 1
-            if self._log_counter % 10 == 0:
-                tel = self.gps.state
-                self.roadbook.log_telemetry(
-                    tel.lat,
-                    tel.lng,
-                    tel.altitude_m,
-                    tel.speed_kmh,
-                    tel.heading_deg,
-                    tel.satellites,
-                    self.fast_brain.network_tier,
-                )
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.0)
 
     async def handle_speech_onset(self) -> dict[str, Any]:
         """主驾开口初帧 (t=0ms)：立即冻结多视角相机画面与此刻海拔经纬度！"""
@@ -361,6 +701,93 @@ class CopilotOrchestrator:
         await self.broadcast({"type": "interrupt"})
         return trunc_info
 
+    def is_moss_active(self) -> bool:
+        """判断当前座舱是否处于 MOSS (550W) 声线/形象/性格或险段自动接管模式。"""
+        hazard_moss = getattr(self, "auto_moss_hazard", False) and (
+            self.blackboard.persona_stance == "focused_buddy" or self.blackboard.cognitive_load == "high"
+        )
+        return bool(
+            hazard_moss
+            or self.tts.voice_preset == "moss"
+            or getattr(self, "companion_personality", "") == "moss_scifi"
+            or getattr(self, "active_avatar_id", "") == "moss_core"
+        )
+
+    def _sync_wakeword_avatar_context(self) -> None:
+        use_moss = (
+            self.active_avatar_id == "moss_core"
+            or self.companion_personality == "moss_scifi"
+            or self.tts.voice_preset == "moss"
+        )
+        self.asr_vad.wakeword.sync_avatar_context(self.active_avatar_id, force_moss=use_moss)
+
+    def _build_wake_ack_line(self) -> tuple[str, str]:
+        """生成零大模型延迟的角色专属『我在』唤醒短应答与情绪。"""
+        use_moss = (
+            self.active_avatar_id == "moss_core"
+            or self.companion_personality == "moss_scifi"
+            or self.tts.voice_preset == "moss"
+        )
+        if use_moss:
+            return ("MOSS在线，请下达指令。", "calm")
+        if self.active_avatar_id == "wanko":
+            return ("汪！我在呢，请讲！", "happy")
+        if self.active_avatar_id == "zhongli":
+            return ("我在，请讲。", "calm")
+        meta = AVATAR_CATALOG.get(self.active_avatar_id, AVATAR_CATALOG["hiyori"])
+        if meta.get("gender") == "male" or self.tts.voice_preset in ("yunxi", "yunjian"):
+            return ("我在，你说！", "happy")
+        if self.tts.voice_preset == "xiaoni":
+            return ("哎，我在呢，你说嗷！", "happy")
+        return ("哎，我在呢！", "happy")
+
+    def _build_sleep_ack_line(self) -> tuple[str, str]:
+        use_moss = (
+            self.active_avatar_id == "moss_core"
+            or self.companion_personality == "moss_scifi"
+            or self.tts.voice_preset == "moss"
+        )
+        if use_moss:
+            return ("MOSS转入静默守候，随时待命。", "calm")
+        meta = AVATAR_CATALOG.get(self.active_avatar_id, AVATAR_CATALOG["hiyori"])
+        if meta.get("gender") == "male" or self.tts.voice_preset in ("yunxi", "yunjian"):
+            return ("好嘞，有事随时叫我。", "calm")
+        return ("好嘞，有需要随时喊我呀~", "calm")
+
+    async def _handle_wake_event(self, res: dict[str, Any]) -> None:
+        """处理语音唤醒事件：广播 HUD 唤醒提示音/倒计时胶囊，并在仅喊唤醒词或喊『退下』时秒回短语音。"""
+        ww_status = self.asr_vad.wakeword.get_status()
+        if res.get("sleep_dismiss"):
+            await self.broadcast(
+                {
+                    "type": "wakeword_event",
+                    "event": "standby",
+                    "wakeword": ww_status,
+                }
+            )
+            line, emo = self._build_sleep_ack_line()
+            if res.get("raw_text"):
+                await self.broadcast({"type": "user_transcript", "text": str(res["raw_text"])})
+            asyncio.create_task(self.speak_preview_line(line, emotion=emo))
+            return
+
+        matched_kw = str(res.get("wake_word") or ww_status.get("last_woken_keyword") or "")
+        is_wake_only = bool(res.get("wake_only"))
+        await self.broadcast(
+            {
+                "type": "wakeword_event",
+                "event": "woken" if is_wake_only else "woken_with_command",
+                "wake_word": matched_kw,
+                "wakeword": ww_status,
+            }
+        )
+        if is_wake_only:
+            await self.broadcast({"type": "cockpit_control", "gesture": "greeting"})
+            if matched_kw:
+                await self.broadcast({"type": "user_transcript", "text": matched_kw})
+            line, emo = self._build_wake_ack_line()
+            asyncio.create_task(self.speak_preview_line(line, emotion=emo, refresh_wake_window=True))
+
     async def _handle_mic_utterance(self, text: str, voice_emotion: str) -> None:
         if voice_emotion == "tired":
             self.blackboard.driver_mood_hint = "tired"
@@ -372,6 +799,11 @@ class CopilotOrchestrator:
             from_voice=True,
         )
 
+    async def _handle_scout_snapshot(self, snapshot_payload: dict[str, Any]) -> None:
+        self.latest_snapshot = snapshot_payload
+        await self.broadcast(snapshot_payload)
+        await self.broadcast({"type": "memory_sync", "overview": self.build_memory_overview()})
+
     async def _handle_proactive_dispatch(
         self,
         trigger_type: str,
@@ -381,6 +813,7 @@ class CopilotOrchestrator:
     ) -> None:
         if self.copilot_status in ("thinking", "speaking") and priority != "P0":
             return
+        self.gatekeeper.record_external_proactive(priority)
         await self.broadcast({"type": "proactive_notice", "trigger_type": trigger_type, "priority": priority})
         await self.submit_dialogue(
             prompt,
@@ -395,7 +828,8 @@ class CopilotOrchestrator:
         chronicle = await self.slow_brain.compile_day_chronicle(old_day, allow_llm_polish=True)
 
         next_day = int(target_day) if target_day is not None else (old_day + 1)
-        next_day = get_or_set_trip_day(settings.db_path, settings.trip_id, new_day=next_day)
+        next_day = get_or_set_trip_day(settings.db_path, self.active_trip_id, new_day=next_day)
+        self._refresh_trip_profile_cache()
         self.gps.set_trip_day(next_day)
         if scenario and scenario in SIM_SCENARIOS:
             self.gps.set_simulation(scenario, speed_multiplier=10.0, sync_default_day=False)
@@ -498,17 +932,67 @@ class CopilotOrchestrator:
         brain_provider: str,
         voice_override: str | None = None,
         moss_takeover: bool = False,
+        send_subtitle: bool = True,
     ) -> None:
-        chunks_buffer = await self._synthesize_sentence_chunks(sentence, voice_override=voice_override)
-        await self._deliver_synthesized_sentence(
-            turn_uid=turn_uid,
-            sentence_index=sentence_index,
-            sentence=sentence,
-            brain_provider=brain_provider,
-            chunks_buffer=chunks_buffer,
+        """单块前瞻实时流式音频推送：CosyVoice2 / 豆包流式首片到达即刻推给前端发声，无需等整句合成完！"""
+        self.copilot_status = "speaking"
+        effective_style = voice_override if voice_override else self.tts.voice_preset
+        self.asr_vad.register_tts_spoken_text(sentence)
+        spoken_variant = self.tts.lexicon.apply(sentence)
+        if spoken_variant != sentence:
+            self.asr_vad.register_tts_spoken_text(spoken_variant)
+
+        if send_subtitle:
+            await self.broadcast(
+                {
+                    "type": "assistant_sentence",
+                    "turn_id": turn_uid,
+                    "sentence_index": sentence_index,
+                    "text": sentence,
+                    "brain_provider": brain_provider,
+                    "network_tier": self.fast_brain.network_tier,
+                    "persona_stance": self.blackboard.persona_stance,
+                    "voice_style": effective_style,
+                    "moss_takeover": moss_takeover,
+                }
+            )
+
+        registered_ref = False
+        sent_count = 0
+
+        async for audio_bytes, raw_mime, tts_prov in self.tts.synthesize_sentence_stream(
+            sentence,
+            network_tier=self.fast_brain.network_tier,
             voice_override=voice_override,
-            moss_takeover=moss_takeover,
-        )
+        ):
+            is_part = ";part=1" in raw_mime
+            clean_mime = raw_mime.split(";", 1)[0]
+            if not registered_ref and clean_mime == "audio/wav" and len(audio_bytes) >= 24000:
+                registered_ref = True
+                asyncio.get_running_loop().run_in_executor(
+                    None,
+                    self.asr_vad.register_tts_reference_wav,
+                    effective_style,
+                    audio_bytes,
+                )
+            await self.broadcast(
+                {
+                    "type": "audio_chunk",
+                    "turn_id": turn_uid,
+                    "sentence_index": sentence_index,
+                    "is_sentence_tail": (not is_part),
+                    "mime": clean_mime,
+                    "audio_b64": base64.b64encode(audio_bytes).decode("ascii"),
+                    "tts_provider": tts_prov,
+                    "voice_style": effective_style,
+                    "moss_takeover": moss_takeover,
+                    "text": sentence,
+                }
+            )
+            sent_count += 1
+
+        if sent_count == 0:
+            self.working_memory.ack_sentence(turn_uid, sentence_index, sentence)
 
     async def submit_dialogue(
         self,
@@ -537,7 +1021,7 @@ class CopilotOrchestrator:
             )
         )
 
-    def current_prompt_state(self, force_moss: bool = False) -> dict[str, Any]:
+    def current_prompt_state(self, force_moss: bool = False, user_query: str = "") -> dict[str, Any]:
         meta = AVATAR_CATALOG.get(self.active_avatar_id, AVATAR_CATALOG["hiyori"])
         use_moss = (
             force_moss
@@ -548,11 +1032,20 @@ class CopilotOrchestrator:
         is_male = (not use_moss) and (
             self.tts.voice_preset in ("yunxi", "yunjian") or meta.get("gender") == "male"
         )
+        ahead_names = [m["name"] for m in self.blackboard.ahead_milestones[:2] if m.get("name")]
+        guide_snippets = self.trip_manager.retrieve_guide_snippets(
+            self.active_trip_id,
+            user_query=user_query,
+            current_section=self.blackboard.current_section,
+            ahead_names=ahead_names,
+        )
         return {
             "moss_mode": use_moss,
             "male_buddy_mode": is_male,
             "personality": self.companion_personality,
             "character_name": meta["name"],
+            "trip_profile": self._cached_trip_profile,
+            "guide_snippets": guide_snippets,
         }
 
     async def handle_cockpit_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -569,6 +1062,7 @@ class CopilotOrchestrator:
                 self.companion_personality = "moss_scifi"
             elif self.companion_personality == "moss_scifi":
                 self.companion_personality = "calm_veteran" if meta["gender"] == "male" else "lively_cute"
+            self._sync_wakeword_avatar_context()
 
             await self.broadcast(
                 {
@@ -580,6 +1074,7 @@ class CopilotOrchestrator:
                     "personality_label": PERSONALITY_CATALOG[self.companion_personality]["label"],
                     "auto_moss_hazard": self.auto_moss_hazard,
                     "gesture": "greeting",
+                    "wakeword": self.asr_vad.wakeword.get_status(),
                 }
             )
             return {
@@ -595,12 +1090,14 @@ class CopilotOrchestrator:
             self._explicit_voice_set_in_turn = True
             if info["preset"] == "moss":
                 self.companion_personality = "moss_scifi"
+            self._sync_wakeword_avatar_context()
             await self.broadcast(
                 {
                     "type": "cockpit_control",
                     "voice_preset": self.tts.voice_preset,
                     "voice_label": info["label"],
                     "personality": self.companion_personality,
+                    "wakeword": self.asr_vad.wakeword.get_status(),
                 }
             )
             return {"ok": True, **info}
@@ -613,6 +1110,7 @@ class CopilotOrchestrator:
                     self.tts.set_voice_preset("moss")
             if "auto_moss_hazard" in args and args["auto_moss_hazard"] is not None:
                 self.auto_moss_hazard = bool(args["auto_moss_hazard"])
+            self._sync_wakeword_avatar_context()
             await self.broadcast(
                 {
                     "type": "cockpit_control",
@@ -620,6 +1118,7 @@ class CopilotOrchestrator:
                     "personality_label": PERSONALITY_CATALOG[self.companion_personality]["label"],
                     "voice_preset": self.tts.voice_preset,
                     "auto_moss_hazard": self.auto_moss_hazard,
+                    "wakeword": self.asr_vad.wakeword.get_status(),
                 }
             )
             return {
@@ -644,6 +1143,166 @@ class CopilotOrchestrator:
                 "ready_modules": [x["name"] for x in rep["items"] if x["status"] == "ready"],
             }
 
+        if name == "update_trip_itinerary":
+            waypoints = args.get("waypoints") or []
+            if not isinstance(waypoints, list) or not waypoints:
+                return {"ok": False, "error": "empty_waypoints"}
+            mode = str(args.get("mode") or "append_or_reroute_ahead")
+            updated_prof = await self.trip_manager.apply_dynamic_itinerary(
+                trip_id=self.active_trip_id,
+                waypoints=waypoints,
+                mode=mode,
+                trip_title=args.get("trip_title"),
+                origin_name=args.get("origin_name"),
+                destination_name=args.get("destination_name"),
+                route_summary=args.get("route_summary"),
+                current_lat=self.blackboard.lat,
+                current_lng=self.blackboard.lng,
+            )
+            self._refresh_trip_profile_cache()
+            self._sync_blackboard()
+            wp_chain = " ➔ ".join(str(w.get("name") or "") for w in waypoints[:6] if w.get("name"))
+            self.timeline.record_event(
+                trip_day=self.blackboard.trip_day,
+                event_type="route_change",
+                title=f"🗺️ 动态改道前往 {updated_prof['destination_name']}",
+                summary=f"更新行程：{wp_chain}（距终点约 {int(self.blackboard.dist_to_lhasa_km)}km）",
+                location_name=self.blackboard.current_section,
+                lat=self.blackboard.lat,
+                lng=self.blackboard.lng,
+                altitude_m=self.blackboard.altitude_m,
+                speed_kmh=self.blackboard.speed_kmh,
+                starred=True,
+            )
+            await self.broadcast(self.build_hud_state())
+            await self.broadcast({"type": "memory_sync", "overview": self.build_memory_overview()})
+            return {
+                "ok": True,
+                "trip_title": updated_prof["trip_title"],
+                "destination_name": updated_prof["destination_name"],
+                "dist_to_destination_km": self.blackboard.dist_to_lhasa_km,
+                "route_summary": updated_prof["route_summary"],
+                "ahead_milestones": [m["name"] for m in self.blackboard.ahead_milestones[:4]],
+            }
+
+        if name == "create_custom_trigger":
+            created_tr = self.gatekeeper.create_custom_trigger(
+                trip_id=self.active_trip_id,
+                trigger_kind=str(args.get("trigger_kind") or "delay_minutes"),
+                remind_message=str(args.get("remind_message") or "车主预设提醒"),
+                delay_minutes=float(args.get("delay_minutes") or 15.0),
+                clock_hhmm=str(args.get("clock_hhmm") or ""),
+                target_place=str(args.get("target_place") or ""),
+                radius_km=float(args.get("radius_km") or 15.0),
+                altitude_threshold_m=float(args.get("altitude_threshold_m") or 0.0),
+                altitude_direction=str(args.get("altitude_direction") or "above"),
+            )
+            await self.broadcast({"type": "memory_sync", "overview": self.build_memory_overview()})
+            return {
+                "ok": True,
+                "trigger_id": created_tr.get("id"),
+                "label": created_tr.get("label"),
+                "remind_message": created_tr.get("remind_message"),
+            }
+
+        if name == "recall_timeline_moment":
+            q_str = str(args.get("query_or_time") or "")
+            t_day = int(args["trip_day"]) if args.get("trip_day") is not None else None
+            return self.timeline.recall_moment_detail(query_or_time=q_str, trip_day=t_day)
+
+        if name == "query_daylight_and_lodging_plan":
+            ref_hhmm = str(args.get("reference_hhmm") or "").strip() or None
+            r_ctx = self.roadbook.get_route_context(
+                self.blackboard.lat,
+                self.blackboard.lng,
+                self.blackboard.altitude_m,
+                now_hhmm=ref_hhmm,
+            )
+            dl = r_ctx.get("daylight_window") or {}
+            return {
+                "ok": True,
+                "current_section": r_ctx.get("current_section"),
+                "current_altitude_m": int(self.blackboard.altitude_m),
+                **dl,
+            }
+
+        if name == "record_expense_or_energy":
+            loc_nm = (
+                self.blackboard.nearest_milestone["name"]
+                if self.blackboard.nearest_milestone
+                else self.blackboard.current_section
+            )
+            amt = float(args.get("amount_cny") or 0.0)
+            rem_km = float(args.get("remaining_range_km") or 0.0)
+            res = self.ledger.record_entry(
+                trip_id=self.active_trip_id,
+                trip_day=self.blackboard.trip_day,
+                category=str(args.get("category") or "other"),
+                amount_cny=amt,
+                title=str(args.get("title") or ""),
+                note=str(args.get("note") or ""),
+                location_name=loc_nm,
+                lat=self.blackboard.lat,
+                lng=self.blackboard.lng,
+                remaining_range_km=rem_km if rem_km > 0 else None,
+            )
+            entry = res.get("entry") or {}
+            ev_title = (
+                f"⛽ 油电补能：¥{amt:g}" + (f"（续航 {rem_km:.0f}km）" if rem_km > 0 else "")
+                if entry.get("category") == "fuel_energy" or rem_km > 0
+                else f"💰 旅途记账：{entry.get('title', '支出')} ¥{amt:g}"
+            )
+            self.timeline.record_event(
+                trip_day=self.blackboard.trip_day,
+                event_type="proactive_care",
+                title=ev_title,
+                summary=f"当前旅程累计总花费 ¥{res['total_cny']:g}",
+                location_name=loc_nm,
+                lat=self.blackboard.lat,
+                lng=self.blackboard.lng,
+                altitude_m=self.blackboard.altitude_m,
+                speed_kmh=self.blackboard.speed_kmh,
+            )
+            await self.broadcast(self.build_hud_state())
+            await self.broadcast({"type": "memory_sync", "overview": self.build_memory_overview()})
+            live_sum = self.get_live_ledger_summary()
+            return {
+                "ok": True,
+                "recorded_entry": entry,
+                "trip_total_cny": live_sum["total_cny"],
+                "range_status": live_sum["range_status"],
+            }
+
+        if name == "query_expense_ledger":
+            live_sum = self.get_live_ledger_summary()
+            return {
+                "ok": True,
+                "total_cny": live_sum["total_cny"],
+                "expense_count": live_sum["expense_count"],
+                "daily_avg_cny": live_sum["daily_avg_cny"],
+                "by_category": [c for c in live_sum["by_category"] if c["amount_cny"] > 0],
+                "recent_items": live_sum["items"][:8],
+                "range_status": live_sum["range_status"],
+            }
+
+        if name == "configure_wakeword_mode":
+            en = bool(args.get("enabled", True))
+            kw_arg = args.get("custom_keywords")
+            follow_av = args.get("follow_avatar")
+            win_sec = args.get("awake_window_sec")
+            ww = self.asr_vad.wakeword.update_config(
+                enabled=en,
+                follow_avatar=bool(follow_av) if follow_av is not None else None,
+                custom_keywords=kw_arg if isinstance(kw_arg, (list, str)) else None,
+                awake_window_sec=float(win_sec) if win_sec is not None else None,
+            )
+            if en and ww["awake_window_sec"] > 0:
+                # 口头刚开启唤醒模式时，留出本轮连续对话缓冲，说完后优雅归入待唤醒
+                self.asr_vad.wakeword.wake_up(ww["primary_keyword"], wake_only=False)
+                ww = self.asr_vad.wakeword.get_status()
+            await self.broadcast({"type": "wakeword_sync", "wakeword": ww})
+            return {"ok": True, "wakeword": ww}
+
         return {"ok": False, "error": f"unknown_tool:{name}"}
 
     async def announce_startup_preflight_if_needed(self, force: bool = False) -> dict[str, Any]:
@@ -665,6 +1324,7 @@ class CopilotOrchestrator:
         text: str,
         emotion: str = "happy",
         voice_override: str | None = None,
+        refresh_wake_window: bool = False,
     ) -> None:
         await self.interrupt_speaking()
         turn_uid = f"preview_{int(asyncio.get_running_loop().time() * 1000)}"
@@ -684,6 +1344,12 @@ class CopilotOrchestrator:
             voice_override=voice_override,
             moss_takeover=bool(voice_override == "moss" and self.tts.voice_preset != "moss"),
         )
+        if refresh_wake_window and self.asr_vad.wakeword.enabled:
+            self.asr_vad.wakeword.wake_up(
+                self.asr_vad.wakeword._last_woken_keyword,
+                wake_only=(self.asr_vad.wakeword.awake_window_sec <= 0),
+            )
+            await self.broadcast({"type": "wakeword_sync", "wakeword": self.asr_vad.wakeword.get_status()})
         self.copilot_status = "idle"
         await self.broadcast({"type": "turn_complete", "turn_id": turn_uid})
 
@@ -698,6 +1364,7 @@ class CopilotOrchestrator:
         from_voice: bool = False,
     ) -> None:
         try:
+            self.asr_vad.wakeword.mark_ai_turn_started(from_awake_dialogue=(not is_proactive))
             self.copilot_status = "thinking"
             await self.broadcast({"type": "status", "copilot_status": "thinking"})
             self._sync_blackboard()
@@ -718,13 +1385,14 @@ class CopilotOrchestrator:
                 or explicit_moss
                 or hazard_moss
             )
-            p_state = self.current_prompt_state(force_moss=(explicit_moss or hazard_moss))
+            p_state = self.current_prompt_state(force_moss=(explicit_moss or hazard_moss), user_query=user_text)
             is_male_buddy = bool(p_state["male_buddy_mode"])
             turn_voice_override = "moss" if use_moss else None
             is_moss_takeover = bool(use_moss and self.tts.voice_preset != "moss")
 
+            user_turn_uid = ""
             if not is_proactive:
-                self.working_memory.append_user_turn(user_text, self.blackboard.trip_day)
+                user_turn_uid = self.working_memory.append_user_turn(user_text, self.blackboard.trip_day)
 
             turn_uid = self.working_memory.begin_assistant_turn(self.blackboard.trip_day)
 
@@ -749,6 +1417,7 @@ class CopilotOrchestrator:
                 if not self.clients:
                     self.working_memory.ack_sentence(turn_uid, s_idx, reply)
                 self.working_memory.finalize_active_turn()
+                self.asr_vad.wakeword.mark_ai_turn_finished(is_proactive=is_proactive)
                 self.copilot_status = "idle"
                 await self.broadcast({"type": "turn_complete", "turn_id": turn_uid})
                 return
@@ -871,6 +1540,28 @@ class CopilotOrchestrator:
                 active_capsule_id = int(created_cap["id"])
                 if not is_proactive:
                     self.blackboard.mark_recent_capsule(active_capsule_id)
+                ev_kind = "milestone_pass" if (is_proactive and "geofence" in proactive_kind) else "journal_snap"
+                ev_title = (
+                    f"🏔️ 打卡地标：{nearest_name}"
+                    if ev_kind == "milestone_pass"
+                    else f"📸 随手记：{nearest_name}"
+                )
+                self.timeline.record_event(
+                    trip_day=self.blackboard.trip_day,
+                    event_type=ev_kind,
+                    title=ev_title,
+                    summary=str(created_cap.get("user_raw_text") or "定格窗外风景与海拔印记")[:120],
+                    location_name=nearest_name,
+                    lat=float(created_cap.get("lat") or self.blackboard.lat),
+                    lng=float(created_cap.get("lng") or self.blackboard.lng),
+                    altitude_m=float(created_cap.get("altitude_m") or self.blackboard.altitude_m),
+                    speed_kmh=self.blackboard.speed_kmh,
+                    capsule_id=active_capsule_id,
+                    photo_path=media_items[0]["saved_path"] if media_items else "",
+                    thumb_data_url=media_items[0]["data_url"] if media_items else "",
+                    turn_uids=[u for u in (user_turn_uid, turn_uid) if u],
+                    starred=(not is_proactive),
+                )
                 await self.broadcast({"type": "capsule_created", "capsule": created_cap, "merged": False})
 
             if intent.is_journal or media_items:
@@ -921,7 +1612,10 @@ class CopilotOrchestrator:
                         male_buddy_mode=is_male_buddy,
                         personality=self.companion_personality,
                         character_name=str(p_state["character_name"]),
-                        prompt_state_getter=lambda: self.current_prompt_state(force_moss=hazard_moss),
+                        prompt_state_getter=lambda: self.current_prompt_state(
+                            force_moss=hazard_moss,
+                            user_query=user_text,
+                        ),
                     ):
                         reply_parts.append(sentence)
                         s_idx = self.working_memory.add_planned_sentence(turn_uid, sentence)
@@ -959,13 +1653,11 @@ class CopilotOrchestrator:
                     if item is None:
                         break
                     s_idx, sentence, brain_provider, live_override, live_takeover = item
-                    chunks_buf = await self._synthesize_sentence_chunks(sentence, voice_override=live_override)
-                    await self._deliver_synthesized_sentence(
+                    await self._stream_sentence_to_hud(
                         turn_uid=turn_uid,
                         sentence_index=s_idx,
                         sentence=sentence,
                         brain_provider=brain_provider,
-                        chunks_buffer=chunks_buf,
                         voice_override=live_override,
                         moss_takeover=live_takeover,
                         send_subtitle=(s_idx != 0),
@@ -988,15 +1680,43 @@ class CopilotOrchestrator:
                     await self.broadcast({"type": "capsule_created", "capsule": updated_cap, "merged": True})
 
             self.working_memory.finalize_active_turn()
+            if not is_proactive and active_capsule_id is None and reply_parts:
+                loc_nm = (
+                    self.blackboard.nearest_milestone["name"]
+                    if self.blackboard.nearest_milestone
+                    else self.blackboard.current_section
+                )
+                recorded_ev = self.timeline.record_dialogue_moment(
+                    trip_day=self.blackboard.trip_day,
+                    user_text=user_text,
+                    assistant_text="".join(reply_parts),
+                    location_name=loc_nm,
+                    lat=self.blackboard.lat,
+                    lng=self.blackboard.lng,
+                    altitude_m=self.blackboard.altitude_m,
+                    speed_kmh=self.blackboard.speed_kmh,
+                    user_turn_uid=user_turn_uid,
+                    assistant_turn_uid=turn_uid,
+                    photo_path=media_items[0]["saved_path"] if media_items else "",
+                    thumb_data_url=media_items[0]["data_url"] if media_items else "",
+                )
+                if recorded_ev is not None:
+                    await self.broadcast({"type": "memory_sync", "overview": self.build_memory_overview()})
+            elif active_capsule_id is not None:
+                await self.broadcast({"type": "memory_sync", "overview": self.build_memory_overview()})
+
+            self.asr_vad.wakeword.mark_ai_turn_finished(is_proactive=is_proactive)
             self.copilot_status = "idle"
             await self.broadcast({"type": "turn_complete", "turn_id": turn_uid})
 
         except asyncio.CancelledError:
+            self.asr_vad.wakeword.mark_ai_turn_finished(is_proactive=is_proactive)
             self.copilot_status = "idle"
             raise
         except Exception as exc:
             # 严守零弹窗红线：任何内部异常后台静默恢复 idle
             self.working_memory.finalize_active_turn()
+            self.asr_vad.wakeword.mark_ai_turn_finished(is_proactive=is_proactive)
             self.copilot_status = "idle"
             await self.broadcast({"type": "status", "copilot_status": "idle", "debug_note": str(exc)})
 
@@ -1269,16 +1989,45 @@ async def post_camera_snap(req: CameraSnapRequest | None = None) -> dict[str, An
 
 @app.post("/api/sim/control")
 async def post_sim_control(req: SimControlRequest) -> dict[str, Any]:
+    if req.scenario == "active_route":
+        orchestrator._sync_gps_active_route(activate=False)
     info = orchestrator.gps.set_simulation(
         req.scenario,
         req.speed_multiplier,
         sync_default_day=req.sync_default_day,
     )
     if req.sync_default_day:
-        get_or_set_trip_day(settings.db_path, settings.trip_id, new_day=info["trip_day"])
+        get_or_set_trip_day(settings.db_path, orchestrator.active_trip_id, new_day=info["trip_day"])
+        orchestrator._refresh_trip_profile_cache()
     orchestrator.gps.set_forced_network_tier(req.forced_network_tier)
     orchestrator._sync_blackboard()
     return {"ok": True, **info, "forced_network_tier": orchestrator.gps.state.forced_network_tier}
+
+
+@app.get("/api/sim/video_source")
+async def get_sim_video_source() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "video_replay": orchestrator.camera_rig.get_video_replay_status(),
+        "live_cameras": orchestrator.camera_rig.live_uvc_slots,
+        "scout_report": orchestrator.vision_scout.last_scout_report,
+    }
+
+
+@app.post("/api/sim/video_source")
+async def post_sim_video_source(req: SimVideoSourceRequest) -> dict[str, Any]:
+    """动态挂载或卸载真实行车 `.mp4` 视频源用于桌面回放与主动搭话调参。"""
+    if req.reset_scout_memory:
+        orchestrator.vision_scout.reset_session_state()
+    res = await orchestrator.camera_rig.mount_video_source(
+        slot=req.slot,
+        video_path=req.video_path,
+        speed_multiplier=req.speed_multiplier,
+        start_sec=req.start_sec,
+        loop=req.loop,
+    )
+    await orchestrator.broadcast(orchestrator.build_hud_state())
+    return res
 
 
 @app.post("/api/trip/advance_day")
@@ -1308,6 +2057,544 @@ async def post_export_journal() -> dict[str, Any]:
     }
 
 
+@app.get("/api/journal/download_zip")
+async def get_download_journal_zip(trip_id: str | None = None) -> Response:
+    tid = (trip_id or orchestrator.active_trip_id).strip()
+    zip_bytes, filename = orchestrator.trip_manager.build_journal_zip_bundle(tid)
+    encoded_fn = quote(filename)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"roadtrip_journal.zip\"; filename*=UTF-8''{encoded_fn}",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+# ==================== V4 通用多旅程管理、提示词攻略导入、时间轴与手账删改、视觉观察哨联调接口 ====================
+
+
+@app.get("/api/trips")
+async def get_trips_list() -> dict[str, Any]:
+    prof = orchestrator._refresh_trip_profile_cache()
+    return {
+        "ok": True,
+        "active_trip_id": orchestrator.active_trip_id,
+        "active_profile": prof,
+        "trips": orchestrator.trip_manager.list_trips(),
+        "archive_stats": orchestrator.archiver.get_archive_stats(
+            orchestrator.active_trip_id,
+            orchestrator.blackboard.trip_day,
+            prof["archive_dir"],
+        ),
+    }
+
+
+@app.post("/api/trips/create")
+async def post_create_trip(req: TripCreateRequest) -> dict[str, Any]:
+    new_prof = await orchestrator.trip_manager.create_new_trip(
+        trip_title=req.trip_title,
+        origin_name=req.origin_name,
+        destination_name=req.destination_name,
+        vehicle_name=req.vehicle_name,
+        template_id=req.template_id,
+        started_date=req.started_date,
+        custom_persona_prompt=req.custom_persona_prompt,
+        custom_guide_doc=req.custom_guide_doc,
+    )
+    orchestrator.switch_active_trip_context(new_prof["trip_id"])
+    await orchestrator.broadcast(orchestrator.build_hud_state())
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {
+        "ok": True,
+        "active_trip_id": orchestrator.active_trip_id,
+        "active_profile": new_prof,
+        "trips": orchestrator.trip_manager.list_trips(),
+    }
+
+
+@app.post("/api/trips/switch")
+async def post_switch_trip(req: TripSwitchRequest) -> dict[str, Any]:
+    prof = orchestrator.switch_active_trip_context(req.trip_id)
+    await orchestrator.broadcast(orchestrator.build_hud_state())
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {
+        "ok": True,
+        "active_trip_id": orchestrator.active_trip_id,
+        "active_profile": prof,
+        "trips": orchestrator.trip_manager.list_trips(),
+    }
+
+
+@app.post("/api/trips/profile")
+async def post_update_trip_profile(request: Request) -> dict[str, Any]:
+    patch = await request.json()
+    if not isinstance(patch, dict):
+        return {"ok": False, "error": "invalid_payload"}
+    tid = str(patch.get("trip_id") or orchestrator.active_trip_id).strip()
+    prof = orchestrator.trip_manager.update_trip_profile(tid, patch)
+    if tid == orchestrator.active_trip_id:
+        orchestrator._refresh_trip_profile_cache()
+        orchestrator.blackboard.trip_day = int(prof["current_day"])
+        orchestrator.gps.set_trip_day(int(prof["current_day"]))
+        await orchestrator.maybe_auto_rollover_calendar_day()
+        prof = orchestrator._refresh_trip_profile_cache()
+        orchestrator._sync_blackboard()
+        await orchestrator.broadcast(orchestrator.build_hud_state())
+        await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {
+        "ok": True,
+        "active_profile": prof,
+        "trips": orchestrator.trip_manager.list_trips(),
+        "archive_stats": orchestrator.archiver.get_archive_stats(
+            orchestrator.active_trip_id,
+            orchestrator.blackboard.trip_day,
+            prof["archive_dir"],
+        ),
+    }
+
+
+@app.post("/api/trips/template")
+async def post_apply_trip_template(req: TripTemplateRequest) -> dict[str, Any]:
+    prof = await orchestrator.trip_manager.apply_builtin_template(orchestrator.active_trip_id, req.template_id)
+    orchestrator._refresh_trip_profile_cache()
+    orchestrator._sync_blackboard()
+    orchestrator.timeline.record_event(
+        trip_day=orchestrator.blackboard.trip_day,
+        event_type="route_change",
+        title=f"🗺️ 切换路线模板：{prof['trip_title']}",
+        summary=prof["route_summary"],
+        location_name=prof["origin_name"],
+        lat=orchestrator.blackboard.lat,
+        lng=orchestrator.blackboard.lng,
+        altitude_m=orchestrator.blackboard.altitude_m,
+        speed_kmh=orchestrator.blackboard.speed_kmh,
+    )
+    await orchestrator.broadcast(orchestrator.build_hud_state())
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": True, "active_profile": prof}
+
+
+@app.post("/api/trips/prefetch_corridor")
+async def post_prefetch_trip_corridor() -> dict[str, Any]:
+    """出发前一键沿当前旅程规划走廊预囤离线补给包（油站/快充/医院/修车厂 + 沿途24h天气）。"""
+    res = await orchestrator.trip_manager.prefetch_trip_corridor(orchestrator.active_trip_id)
+    prof = orchestrator._refresh_trip_profile_cache()
+    orchestrator._sync_blackboard()
+    await orchestrator.broadcast(orchestrator.build_hud_state())
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {**res, "active_profile": prof}
+
+
+@app.post("/api/trips/reset")
+@app.post("/api/trip/reset")
+async def post_reset_current_trip(req: TripResetRequest | None = None) -> dict[str, Any]:
+    dep_date = req.started_date if req else None
+    clear_facts = bool(req.clear_companion_facts) if req else False
+    prof = orchestrator.trip_manager.reset_trip_for_departure(
+        trip_id=orchestrator.active_trip_id,
+        started_date=dep_date,
+        clear_companion_facts=clear_facts,
+    )
+    orchestrator.working_memory.restore_recent_from_db()
+    orchestrator.blackboard.recent_capsule_id = None
+    orchestrator.blackboard.trip_day = 1
+    orchestrator.gps.set_trip_day(1)
+    orchestrator.latest_snapshot = None
+    orchestrator.latest_recall_badge = None
+    orchestrator._refresh_trip_profile_cache()
+    orchestrator._sync_blackboard()
+    await orchestrator.broadcast(orchestrator.build_hud_state())
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {
+        "ok": True,
+        "active_profile": prof,
+        "overview": orchestrator.build_memory_overview(),
+    }
+
+
+@app.patch("/api/capsules/{capsule_id}")
+async def patch_capsule_item(capsule_id: int, req: CapsulePatchRequest) -> dict[str, Any]:
+    updated = orchestrator.capsules.update_capsule(
+        capsule_id=capsule_id,
+        user_raw_text=req.user_raw_text,
+        nearest_milestone=req.nearest_milestone,
+        tags=req.tags,
+    )
+    if not updated:
+        return {"ok": False, "error": "capsule_not_found"}
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": True, "capsule": updated}
+
+
+@app.delete("/api/capsules/{capsule_id}")
+async def delete_capsule_item(capsule_id: int) -> dict[str, Any]:
+    ok = orchestrator.capsules.delete_capsule(capsule_id)
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": ok}
+
+
+@app.get("/api/timeline")
+async def get_timeline_events(trip_day: int | None = None, limit: int = 50) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "trip_id": orchestrator.active_trip_id,
+        "events": orchestrator.timeline.list_events(trip_day=trip_day, limit=limit),
+    }
+
+
+@app.delete("/api/timeline/{event_id}")
+async def delete_timeline_event_item(event_id: int) -> dict[str, Any]:
+    ok = orchestrator.timeline.delete_event(event_id)
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": ok}
+
+
+@app.get("/api/triggers")
+async def get_custom_triggers() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "items": orchestrator.gatekeeper.list_custom_triggers(orchestrator.active_trip_id, include_fired=True),
+    }
+
+
+@app.post("/api/triggers")
+async def post_create_custom_trigger(req: CustomTriggerCreateRequest) -> dict[str, Any]:
+    item = orchestrator.gatekeeper.create_custom_trigger(
+        trip_id=orchestrator.active_trip_id,
+        trigger_kind=req.trigger_kind,
+        remind_message=req.remind_message,
+        delay_minutes=req.delay_minutes,
+        clock_hhmm=req.clock_hhmm,
+        target_place=req.target_place,
+        radius_km=req.radius_km,
+        altitude_threshold_m=req.altitude_threshold_m,
+        altitude_direction=req.altitude_direction,
+    )
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": True, "item": item}
+
+
+@app.delete("/api/triggers/{trigger_id}")
+async def delete_custom_trigger_item(trigger_id: int) -> dict[str, Any]:
+    ok = orchestrator.gatekeeper.delete_custom_trigger(orchestrator.active_trip_id, trigger_id)
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": ok}
+
+
+@app.post("/api/scout/demo")
+async def post_scout_demo(req: ScoutDemoRequest) -> dict[str, Any]:
+    res = await orchestrator.vision_scout.trigger_simulated_maneuver(req.kind)
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    await orchestrator.broadcast(orchestrator.build_hud_state())
+    return {"ok": True, **res}
+
+
+@app.get("/api/dashboard/overview")
+async def get_dashboard_overview(trip_day: int | None = None) -> dict[str, Any]:
+    """全景数据与足迹看板聚合接口：返回轨迹足迹、高德真实路网几何、KPI 极值、事件分布、延时底片/大片与账本续航。"""
+    orchestrator._sync_blackboard()
+    prof = orchestrator._refresh_trip_profile_cache()
+    await orchestrator.trip_manager.compute_and_cache_driving_route(orchestrator.active_trip_id)
+    analytics = orchestrator.trip_manager.build_dashboard_analytics(
+        trip_id=orchestrator.active_trip_id,
+        trip_day=trip_day,
+        max_track_points=720,
+    )
+    driven_km = float((analytics.get("kpis") or {}).get("driven_km") or 0.0)
+    return {
+        "ok": True,
+        "trip_id": orchestrator.active_trip_id,
+        "current_day": orchestrator.blackboard.trip_day,
+        "current_pos": {
+            "lat": orchestrator.blackboard.lat,
+            "lng": orchestrator.blackboard.lng,
+            "altitude_m": orchestrator.blackboard.altitude_m,
+            "speed_kmh": orchestrator.blackboard.speed_kmh,
+            "heading_deg": orchestrator.blackboard.heading_deg,
+            "section_name": orchestrator.blackboard.current_section,
+            "dist_to_dest_km": orchestrator.blackboard.dist_to_lhasa_km,
+            "destination_name": prof["destination_name"],
+        },
+        "archive_stats": orchestrator.archiver.get_archive_stats(
+            orchestrator.active_trip_id,
+            orchestrator.blackboard.trip_day,
+            prof["archive_dir"],
+        ),
+        "ledger_summary": orchestrator.get_live_ledger_summary(current_driven_km=driven_km),
+        "timelapse_videos": orchestrator.media_studio.list_videos(orchestrator.active_trip_id),
+        "capsules": orchestrator.capsules.list_capsules(limit=60, trip_day=trip_day),
+        "chronicles": orchestrator.recall.list_chronicles(),
+        "companion_memories": orchestrator.recall.list_companion_memories(),
+        "custom_triggers": orchestrator.gatekeeper.list_custom_triggers(orchestrator.active_trip_id, include_fired=True),
+        **analytics,
+    }
+
+
+@app.get("/api/expenses")
+async def get_trip_expenses() -> dict[str, Any]:
+    return {"ok": True, **orchestrator.get_live_ledger_summary()}
+
+
+@app.post("/api/expenses")
+async def post_create_trip_expense(req: ExpenseCreateRequest) -> dict[str, Any]:
+    loc_nm = (
+        orchestrator.blackboard.nearest_milestone["name"]
+        if orchestrator.blackboard.nearest_milestone
+        else orchestrator.blackboard.current_section
+    )
+    res = orchestrator.ledger.record_entry(
+        trip_id=orchestrator.active_trip_id,
+        trip_day=int(req.trip_day or orchestrator.blackboard.trip_day),
+        category=req.category,
+        amount_cny=req.amount_cny,
+        title=req.title,
+        note=req.note,
+        location_name=loc_nm,
+        lat=orchestrator.blackboard.lat,
+        lng=orchestrator.blackboard.lng,
+        remaining_range_km=req.remaining_range_km,
+    )
+    await orchestrator.broadcast(orchestrator.build_hud_state())
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": True, **res, "ledger_summary": orchestrator.get_live_ledger_summary()}
+
+
+@app.post("/api/expenses/range")
+async def post_update_vehicle_range(req: RangeUpdateRequest) -> dict[str, Any]:
+    r_stat = orchestrator.ledger.update_remaining_range(
+        trip_id=orchestrator.active_trip_id,
+        remaining_range_km=req.remaining_range_km,
+        full_range_km=req.full_range_km,
+    )
+    await orchestrator.broadcast(orchestrator.build_hud_state())
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": True, "range_status": r_stat, "ledger_summary": orchestrator.get_live_ledger_summary()}
+
+
+@app.delete("/api/expenses/{expense_id}")
+async def delete_trip_expense(expense_id: int) -> dict[str, Any]:
+    deleted = orchestrator.ledger.delete_entry(orchestrator.active_trip_id, expense_id)
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": deleted, "ledger_summary": orchestrator.get_live_ledger_summary()}
+
+
+@app.post("/api/timelapse/synthesize")
+async def post_synthesize_timelapse_video(req: TimelapseSynthesizeRequest) -> dict[str, Any]:
+    prof = orchestrator._refresh_trip_profile_cache()
+    nearest_place = (
+        orchestrator.blackboard.nearest_milestone["name"]
+        if orchestrator.blackboard.nearest_milestone
+        else orchestrator.blackboard.current_section
+    )
+    res = await orchestrator.media_studio.synthesize_timelapse_mp4(
+        trip_id=orchestrator.active_trip_id,
+        trip_title=prof["trip_title"],
+        trip_day=req.trip_day,
+        fps=req.fps,
+        archive_dir_override=str(prof["archive_dir"]),
+        archiver=orchestrator.archiver,
+        camera_rig=orchestrator.camera_rig,
+        fallback_telemetry=orchestrator.gps.state.to_dict(),
+        fallback_place=nearest_place,
+    )
+    if res.get("ok"):
+        await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {**res, "timelapse_videos": orchestrator.media_studio.list_videos(orchestrator.active_trip_id)}
+
+
+@app.get("/api/media/video/{video_id}")
+async def get_timelapse_video_stream(video_id: int, download: int = 0):
+    rec = orchestrator.media_studio.get_video_record(video_id)
+    if not rec:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "video_not_found"})
+    fp = Path(str(rec["file_path"]))
+    headers: dict[str, str] = {}
+    if download:
+        encoded = quote(fp.name)
+        headers["Content-Disposition"] = f"attachment; filename=\"timelapse_reel.mp4\"; filename*=UTF-8''{encoded}"
+    return FileResponse(str(fp), media_type="video/mp4", headers=headers)
+
+
+@app.delete("/api/media/video/{video_id}")
+async def delete_timelapse_video(video_id: int) -> dict[str, Any]:
+    deleted = orchestrator.media_studio.delete_video(orchestrator.active_trip_id, video_id)
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": deleted, "timelapse_videos": orchestrator.media_studio.list_videos(orchestrator.active_trip_id)}
+
+
+@app.post("/api/media/import_external")
+async def post_import_external_photos(
+    files: list[UploadFile] = File(...),
+    trip_day: int | None = Form(None),
+    client_mtimes: str = Form("[]"),
+    caption: str = Form(""),
+) -> dict[str, Any]:
+    prof = orchestrator._refresh_trip_profile_cache()
+    try:
+        mtimes_list = json.loads(client_mtimes) if client_mtimes else []
+    except Exception:
+        mtimes_list = []
+
+    uploads_payload: list[dict[str, Any]] = []
+    for i, uf in enumerate(files[:30]):
+        data = await uf.read()
+        if not data:
+            continue
+        mt = mtimes_list[i] if (isinstance(mtimes_list, list) and i < len(mtimes_list)) else None
+        uploads_payload.append(
+            {
+                "filename": uf.filename or f"camera_{i + 1}.jpg",
+                "content": data,
+                "client_mtime_ms": mt,
+            }
+        )
+
+    if not uploads_payload:
+        return {"ok": False, "error": "未收到有效的图片文件"}
+
+    res = await orchestrator.media_studio.import_external_photos(
+        trip_id=orchestrator.active_trip_id,
+        default_day=int(trip_day or orchestrator.blackboard.trip_day),
+        started_date=str(prof["started_date"]),
+        uploads=uploads_payload,
+        capsule_service=orchestrator.capsules,
+        timeline_service=orchestrator.timeline,
+        roadbook=orchestrator.roadbook,
+        fallback_pos={
+            "lat": orchestrator.blackboard.lat,
+            "lng": orchestrator.blackboard.lng,
+            "altitude_m": orchestrator.blackboard.altitude_m,
+            "speed_kmh": orchestrator.blackboard.speed_kmh,
+        },
+        caption=caption,
+        archive_dir_override=str(prof["archive_dir"]),
+    )
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return res
+
+
+@app.get("/api/timeline/{event_id}/detail")
+async def get_timeline_event_detail(event_id: int) -> dict[str, Any]:
+    """获取单条时间轴事件关联的逐字原始对话轮次与高清底片地址。"""
+    from .memory import connect_memory_db
+
+    with connect_memory_db(settings.db_path) as conn:
+        ev = conn.execute(
+            "SELECT * FROM timeline_events WHERE id = ? AND trip_id = ?",
+            (int(event_id), orchestrator.active_trip_id),
+        ).fetchone()
+        if not ev:
+            return {"ok": False, "error": "event_not_found"}
+        ev_d = dict(ev)
+        uids = [u.strip() for u in str(ev_d.get("turn_uids") or "").split(",") if u.strip()]
+        verbatim: list[dict[str, Any]] = []
+        if uids:
+            ph = ",".join("?" for _ in uids)
+            rows = conn.execute(
+                f"SELECT created_at, role, spoken_text, was_interrupted FROM dialogue_turns WHERE turn_uid IN ({ph}) ORDER BY id ASC",
+                uids,
+            ).fetchall()
+            verbatim = [dict(r) for r in rows]
+        elif ev_d.get("event_time"):
+            rows = conn.execute(
+                """
+                SELECT created_at, role, spoken_text, was_interrupted
+                FROM dialogue_turns
+                WHERE trip_id = ?
+                  AND created_at BETWEEN datetime(?, '-4 minutes') AND datetime(?, '+4 minutes')
+                ORDER BY id ASC
+                LIMIT 10
+                """,
+                (orchestrator.active_trip_id, ev_d["event_time"], ev_d["event_time"]),
+            ).fetchall()
+            verbatim = [dict(r) for r in rows]
+
+    has_file = bool(ev_d.get("photo_path") and Path(str(ev_d["photo_path"])).is_file())
+    return {
+        "ok": True,
+        "event": ev_d,
+        "verbatim_turns": verbatim,
+        "photo_url": f"/api/media/timeline/{event_id}" if has_file else (ev_d.get("thumb_data_url") or ""),
+    }
+
+
+@app.get("/api/media/timelapse/{frame_id}")
+async def get_timelapse_frame_image(frame_id: int):
+    from .memory import connect_memory_db
+
+    with connect_memory_db(settings.db_path) as conn:
+        row = conn.execute("SELECT file_path FROM timelapse_frames WHERE id = ?", (int(frame_id),)).fetchone()
+    if not row or not row["file_path"]:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "frame_not_found"})
+    fp = Path(str(row["file_path"]))
+    if not fp.is_file():
+        return JSONResponse(status_code=404, content={"ok": False, "error": "file_missing"})
+    return FileResponse(str(fp), media_type="image/jpeg")
+
+
+@app.get("/api/media/timeline/{event_id}")
+async def get_timeline_event_image(event_id: int):
+    from .memory import connect_memory_db
+
+    with connect_memory_db(settings.db_path) as conn:
+        row = conn.execute(
+            "SELECT photo_path, thumb_data_url FROM timeline_events WHERE id = ?",
+            (int(event_id),),
+        ).fetchone()
+    if not row:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "event_not_found"})
+    fp_str = str(row["photo_path"] or "").strip()
+    if fp_str and Path(fp_str).is_file():
+        return FileResponse(fp_str, media_type="image/jpeg")
+    thumb = str(row["thumb_data_url"] or "")
+    if thumb.startswith("data:image/jpeg;base64,"):
+        raw = base64.b64decode(thumb.split(",", 1)[1])
+        return Response(content=raw, media_type="image/jpeg")
+    return JSONResponse(status_code=404, content={"ok": False, "error": "photo_missing"})
+
+
+@app.post("/api/timelapse/{frame_id}/star")
+async def post_star_timelapse_to_capsule(frame_id: int) -> dict[str, Any]:
+    """将后台静默抓拍的某张精彩延时底片一键收藏升级为正式手账胶囊！"""
+    from .memory import connect_memory_db
+    from .memory.timeline_service import _make_thumb_data_url
+
+    with connect_memory_db(settings.db_path) as conn:
+        row = conn.execute(
+            "SELECT * FROM timelapse_frames WHERE id = ? AND trip_id = ?",
+            (int(frame_id), orchestrator.active_trip_id),
+        ).fetchone()
+    if not row:
+        return {"ok": False, "error": "frame_not_found"}
+    tf = dict(row)
+    fp = str(tf.get("file_path") or "")
+    thumb = _make_thumb_data_url(fp, max_size=(960, 540), quality=78)
+    cap = orchestrator.capsules.create_capsule(
+        trip_day=int(tf.get("trip_day") or orchestrator.blackboard.trip_day),
+        source_mode="explicit_journal",
+        section_name=orchestrator.blackboard.current_section,
+        nearest_milestone=str(tf.get("nearest_place") or "延时精选"),
+        lat=float(tf.get("lat") or 0.0),
+        lng=float(tf.get("lng") or 0.0),
+        altitude_m=float(tf.get("altitude_m") or 0.0),
+        speed_kmh=float(tf.get("speed_kmh") or 0.0),
+        user_raw_text=f"从行车延时底片精选收藏（抓拍于 {tf.get('captured_at', '')}）",
+        media_items=[
+            {
+                "camera_slot": str(tf.get("camera_slot") or "front"),
+                "captured_at": str(tf.get("captured_at") or ""),
+                "saved_path": fp,
+                "data_url": thumb,
+            }
+        ],
+        custom_tags=["延时精选"],
+    )
+    await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
+    return {"ok": True, "capsule": cap}
+
+
 @app.post("/api/proactive/demo")
 async def post_proactive_demo(req: ProactiveDemoRequest) -> dict[str, Any]:
     await orchestrator.gatekeeper.trigger_demo_event(req.kind)
@@ -1329,6 +2616,8 @@ async def post_tts_voice(req: VoicePresetRequest) -> dict[str, Any]:
     if req.auto_moss_hazard is not None:
         orchestrator.auto_moss_hazard = bool(req.auto_moss_hazard)
     info = orchestrator.tts.set_voice_preset(req.preset or orchestrator.tts.voice_preset)
+    orchestrator._sync_wakeword_avatar_context()
+    await orchestrator.broadcast({"type": "wakeword_sync", "wakeword": orchestrator.asr_vad.wakeword.get_status()})
     if req.preview:
         if req.auto_moss_hazard is True and req.preset is None:
             asyncio.create_task(
@@ -1353,6 +2642,31 @@ async def post_tts_voice(req: VoicePresetRequest) -> dict[str, Any]:
     return {"ok": True, "auto_moss_hazard": orchestrator.auto_moss_hazard, **info}
 
 
+@app.get("/api/tts/lexicon")
+async def get_tts_pronunciation_lexicon() -> dict[str, Any]:
+    return {"ok": True, **orchestrator.tts.lexicon.to_public_dict()}
+
+
+@app.post("/api/tts/lexicon")
+async def post_tts_pronunciation_lexicon(req: TTSLexiconRequest) -> dict[str, Any]:
+    info = orchestrator.tts.lexicon.upsert_entries(req.entries)
+    if req.preview:
+        sample = req.preview_text.strip()
+        if not sample and req.entries:
+            first_word = next(iter(req.entries.keys()))
+            sample = f"发音词库已更新，现在试读：{first_word}。"
+        if sample:
+            emo = "calm" if orchestrator.tts.voice_preset == "moss" else "happy"
+            asyncio.create_task(orchestrator.speak_preview_line(sample, emotion=emo))
+    return {"ok": True, **info}
+
+
+@app.delete("/api/tts/lexicon")
+async def delete_tts_pronunciation_entry(word: str) -> dict[str, Any]:
+    info = orchestrator.tts.lexicon.remove_custom_entry(word)
+    return {"ok": True, **info}
+
+
 @app.get("/api/memories")
 async def get_memories() -> dict[str, Any]:
     return {
@@ -1362,14 +2676,84 @@ async def get_memories() -> dict[str, Any]:
 
 
 @app.post("/api/audio/transcribe")
-async def post_transcribe_wav(file: UploadFile = File(...)) -> dict[str, Any]:
+async def post_transcribe_wav(
+    file: UploadFile = File(...),
+    source: str = Form("handsfree"),
+) -> dict[str, Any]:
     wav_bytes = await file.read()
-    res = await orchestrator.asr_vad.transcribe_wav_bytes_detailed(wav_bytes)
+    bypass_wake = str(source or "").strip().lower() == "manual"
+    res = await orchestrator.asr_vad.transcribe_wav_bytes_detailed(wav_bytes, bypass_wakeword=bypass_wake)
+    if res.get("ok"):
+        if res.get("wake_only") or res.get("sleep_dismiss"):
+            await orchestrator._handle_wake_event(res)
+            return res
+        if res.get("woke_this_turn"):
+            await orchestrator._handle_wake_event(res)
     text = str(res.get("text") or "").strip()
     emo = str(res.get("emotion") or "neutral")
     if res.get("ok") and text:
         await orchestrator.submit_dialogue(text, is_proactive=False, voice_emotion=emo, from_voice=True)
     return res
+
+
+@app.get("/api/audio/asr_vocab")
+async def get_asr_vocab() -> dict[str, Any]:
+    return {"ok": True, **orchestrator.asr_vad.vocab.to_public_dict()}
+
+
+@app.post("/api/audio/asr_vocab")
+async def post_asr_vocab(req: ASRVocabUpdateRequest) -> dict[str, Any]:
+    info = orchestrator.asr_vad.vocab.add_words_or_rules(
+        raw_text=req.raw_text,
+        hotwords=req.hotwords,
+        replacements=req.replacements,
+        auto_route_hotwords=req.auto_route_hotwords,
+    )
+    return {"ok": True, **info}
+
+
+@app.delete("/api/audio/asr_vocab")
+async def delete_asr_vocab_entry(word: str = "", wrong_key: str = "") -> dict[str, Any]:
+    info = orchestrator.asr_vad.vocab.remove_entry(word=word, wrong_key=wrong_key)
+    return {"ok": True, **info}
+
+
+@app.post("/api/audio/asr_vocab/test")
+async def post_test_asr_vocab(req: ASRVocabTestRequest) -> dict[str, Any]:
+    orig = (req.text or "").strip()
+    corrected = orchestrator.asr_vad.vocab.apply(orig)
+    return {
+        "ok": True,
+        "original": orig,
+        "corrected": corrected,
+        "changed": orig != corrected,
+    }
+
+
+@app.get("/api/audio/wakeword")
+async def get_wakeword_status() -> dict[str, Any]:
+    orchestrator._sync_wakeword_avatar_context()
+    return {"ok": True, "wakeword": orchestrator.asr_vad.wakeword.get_status()}
+
+
+@app.post("/api/audio/wakeword")
+async def post_wakeword_config(req: WakewordConfigRequest) -> dict[str, Any]:
+    orchestrator._sync_wakeword_avatar_context()
+    ww = orchestrator.asr_vad.wakeword.update_config(
+        enabled=req.enabled,
+        follow_avatar=req.follow_avatar,
+        custom_keywords=req.custom_keywords,
+        awake_window_sec=req.awake_window_sec,
+        sensitivity=req.sensitivity,
+    )
+    if req.action == "wake" and ww["enabled"]:
+        orchestrator.asr_vad.wakeword.wake_up(ww["primary_keyword"], wake_only=True)
+        ww = orchestrator.asr_vad.wakeword.get_status()
+    elif req.action == "standby":
+        orchestrator.asr_vad.wakeword.enter_standby()
+        ww = orchestrator.asr_vad.wakeword.get_status()
+    await orchestrator.broadcast({"type": "wakeword_sync", "wakeword": ww})
+    return {"ok": True, "wakeword": ww}
 
 
 @app.get("/api/audio/voiceprint")
@@ -1378,9 +2762,13 @@ async def get_voiceprint_status() -> dict[str, Any]:
 
 
 @app.post("/api/audio/voiceprint/enroll")
-async def post_enroll_voiceprint(file: UploadFile = File(...)) -> dict[str, Any]:
+async def post_enroll_voiceprint(
+    file: UploadFile = File(...),
+    role: str = Form("driver"),
+    label: str = Form(""),
+) -> dict[str, Any]:
     wav_bytes = await file.read()
-    res = await orchestrator.asr_vad.enroll_voiceprint_wav_bytes(wav_bytes)
+    res = await orchestrator.asr_vad.enroll_voiceprint_wav_bytes(wav_bytes, role=role, label=label)
     if res.get("ok"):
         await orchestrator.broadcast({"type": "voiceprint_sync", "voiceprint": res["voiceprint"]})
     return res
@@ -1394,8 +2782,8 @@ async def post_toggle_voiceprint(req: VoiceprintToggleRequest) -> dict[str, Any]
 
 
 @app.delete("/api/audio/voiceprint")
-async def delete_voiceprint() -> dict[str, Any]:
-    vp = orchestrator.asr_vad.clear_voiceprint()
+async def delete_voiceprint(role: str | None = None) -> dict[str, Any]:
+    vp = orchestrator.asr_vad.clear_voiceprint(role=role)
     await orchestrator.broadcast({"type": "voiceprint_sync", "voiceprint": vp})
     return {"ok": True, "voiceprint": vp}
 

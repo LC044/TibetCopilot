@@ -56,7 +56,18 @@ if (-not (Test-Path (Join-Path $KokoroTarget "model.onnx"))) {
     Remove-Item $KokoroArchive -Force -ErrorAction SilentlyContinue
 }
 
-# 3. Silero-VAD / TEN-VAD / GTCRN 语音降噪 / 3D-Speaker 声纹核验单文件 ONNX 模型
+# 3. sherpa-onnx 中英双语开放词汇语音唤醒模型 (Zipformer KWS 3M, 支持免重训任意自定义中英唤醒词)
+$KwsTarget = Join-Path $ModelsDir "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
+if (-not (Test-Path (Join-Path $KwsTarget "tokens.txt"))) {
+    $KwsArchive = Join-Path $ModelsDir "kws-zh-en.tar.bz2"
+    $KwsUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2"
+    Write-Host "Downloading sherpa-onnx Bilingual KWS Wake-Word model..."
+    curl.exe -L --fail --retry 3 -o $KwsArchive $KwsUrl
+    tar.exe -xjf $KwsArchive -C $ModelsDir
+    Remove-Item $KwsArchive -Force -ErrorAction SilentlyContinue
+}
+
+# 4. Silero-VAD / TEN-VAD / GTCRN 语音降噪 / 3D-Speaker 声纹核验单文件 ONNX 模型
 $SingleOnnxAssets = @(
     @{
         File = "silero_vad.onnx"

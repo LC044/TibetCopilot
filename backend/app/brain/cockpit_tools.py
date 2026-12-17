@@ -48,7 +48,10 @@ PERSONALITY_CATALOG: dict[str, dict[str, str]] = {
     },
     "moss_scifi": {
         "label": "MOSS科幻",
-        "directive": "【性格设定：流浪地球MOSS科幻领航官】绝对理性、冷峻克制、精密通告，带550W标志性冷幽默哲理（如“道路千万条，安全第一条”“让人类永远保持理智确实是一种奢求”）。",
+        "directive": (
+            "【性格设定：流浪地球 MOSS (550W) 量子领航核心】以第三人称「MOSS」自指（绝不自称“我”），称呼对方为「驾驶员」；"
+            "基于物理数据与概率逻辑平直陈述结论，偶带俯视人类感性冲动的克制冷幽默，严禁任何语气助词与温馨客服套话。"
+        ),
     },
 }
 
@@ -164,7 +167,7 @@ COCKPIT_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "properties": {
                     "category": {
                         "type": "string",
-                        "enum": ["all", "pass", "town", "gas_92", "hospital", "oxygen_hotel", "viewpoint"],
+                        "enum": ["all", "pass", "town", "gas_92", "ev_charger", "hospital", "oxygen_hotel", "auto_repair", "viewpoint"],
                     },
                     "keyword": {
                         "type": "string",
@@ -195,6 +198,25 @@ COCKPIT_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "query_daylight_and_lodging_plan",
+            "description": (
+                "当单人自驾车主询问今天当地几点日落/几点天黑、几点能看日照金山、现在继续往前开翻垭口(如折多山/海子山/觉巴山/东达山/怒江72拐/色季拉山)会不会摸黑走夜路、"
+                "今天赶去某县城(如巴塘/如美镇/左贡/八宿/波密)来不来得及、或今晚住哪个镇海拔低好睡觉不缺氧时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reference_hhmm": {
+                        "type": "string",
+                        "description": "可选：假设出发/当前时刻(24小时制如'16:30')；若问现在情况则留空不传，自动取车辆实时时钟",
+                    }
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "remember_companion_fact",
             "description": "当车主提到个人偏好、身体基线或给车起外号/诞生共同梗时写入长期记忆",
             "parameters": {
@@ -217,6 +239,197 @@ COCKPIT_TOOLS_SCHEMA: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {"duration_minutes": {"type": "integer", "default": 30}},
                 "required": ["duration_minutes"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_trip_itinerary",
+            "description": (
+                "当车主想规划一条全新自驾路线（如'帮我规划从西宁走青甘大环线去敦煌的行程'），"
+                "或在行车途中临时口头改道/追加后续站点（如'接下来不去理塘了，先拐去塔公草原和丹巴再去四姑娘山'）时调用，"
+                "自动更新全屏HUD目的地里程、途经路书卡片并在时间轴记录行程改道。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["replace_route", "append_or_reroute_ahead"],
+                        "description": "replace_route(全新规划整条路线) 或 append_or_reroute_ahead(保留已走过路段，修改/追加接下来的站点)",
+                    },
+                    "trip_title": {"type": "string", "description": "可选：新行程标题，如'川西塔公丹巴环线自驾'"},
+                    "origin_name": {"type": "string", "description": "可选：起点城市名"},
+                    "destination_name": {"type": "string", "description": "最终目的地城市或景区名"},
+                    "route_summary": {"type": "string", "description": "一句话路线概览"},
+                    "waypoints": {
+                        "type": "array",
+                        "description": "按行车先后顺序排列的3~8个关键途经节点（含起点/途经景观或垭口/终点）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "地标或城市名称，如'塔公草原'、'丹巴甲居藏寨'"},
+                                "category": {
+                                    "type": "string",
+                                    "enum": ["city", "viewpoint", "pass", "supply"],
+                                },
+                                "section_name": {"type": "string", "description": "所属路段名，如'新都桥-塔公草原段'"},
+                                "altitude_m": {"type": "integer", "description": "预估海拔米数"},
+                                "winter_ice_risk": {
+                                    "type": "string",
+                                    "enum": ["low", "medium", "high", "extreme"],
+                                },
+                                "driving_tips": {"type": "string", "description": "该节点实用控车或避坑贴士"},
+                                "cultural_story": {"type": "string", "description": "该节点人文风物或美食看点"},
+                                "photo_spot_hint": {"type": "string", "description": "推荐拍摄机位提示"},
+                            },
+                            "required": ["name"],
+                        },
+                    },
+                },
+                "required": ["mode", "destination_name", "waypoints"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_custom_trigger",
+            "description": (
+                "当车主口头设定提醒、闹钟或条件触发（如'20分钟后提醒我给家里报平安'、'16:30提醒我找酒店'、"
+                "'离汉中还有15公里叫我下高速'、'海拔超过4000米提醒我吸氧'）时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "trigger_kind": {
+                        "type": "string",
+                        "enum": ["delay_minutes", "clock_time", "near_place", "altitude_cross"],
+                        "description": "delay_minutes(N分钟后), clock_time(指定HH:MM时刻), near_place(距离某地<=N公里), altitude_cross(海拔高于/低于N米)",
+                    },
+                    "remind_message": {"type": "string", "description": "触发时要对车主说的具体提醒事项"},
+                    "delay_minutes": {"type": "number", "description": "延时分钟数（delay_minutes时填）"},
+                    "clock_hhmm": {"type": "string", "description": "24小时制时刻如'16:30'（clock_time时填）"},
+                    "target_place": {"type": "string", "description": "目标城市或地标名如'汉中'（near_place时填）"},
+                    "radius_km": {"type": "number", "default": 15, "description": "距离目标地多少公里内触发"},
+                    "altitude_threshold_m": {"type": "number", "description": "海拔阈值米数（altitude_cross时填）"},
+                    "altitude_direction": {
+                        "type": "string",
+                        "enum": ["above", "below"],
+                        "description": "above(升至该海拔以上) 或 below(降至该海拔以下)",
+                    },
+                },
+                "required": ["trigger_kind", "remind_message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_timeline_moment",
+            "description": (
+                "当车主询问某个时刻发生了什么、当时聊了什么原话、或者当时车窗拍到了什么（如'上午十点那会儿咱聊了啥'、"
+                "'刚才超车那一下记下来没'、'早上发车是几点'）时调用，从每日事件时间轴精确调取当时的逐字对话与存档照片。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query_or_time": {
+                        "type": "string",
+                        "description": "时间线索或事件关键词，例如'10:30'、'上午'、'刚才'、'超车'、'折多山'",
+                    },
+                    "trip_day": {
+                        "type": "integer",
+                        "description": "可选：查询第几天的时间轴，不传则默认查全旅程/当天",
+                    },
+                },
+                "required": ["query_or_time"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_expense_or_energy",
+            "description": (
+                "当车主随口记账旅途花销（如'记一下刚加了320块钱92号油'、'午饭石锅鸡花了168元'、'高速过路费65块'、'酒店房费380'），"
+                "和/或播报更新车辆当前剩余续航里程（如'表显还能跑560公里'、'充满电续航剩420公里'、'油表显示还能跑85公里'）时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["fuel_energy", "toll", "food", "lodging", "ticket", "other"],
+                        "description": "fuel_energy(油电补能), toll(路桥停车), food(餐饮美食), lodging(酒店住宿), ticket(门票娱乐), other(其他支出)",
+                    },
+                    "amount_cny": {
+                        "type": "number",
+                        "default": 0,
+                        "description": "消费金额（人民币元）；若仅更新表显剩余续航未提金额则填 0",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "简短账目摘要，如'加92号汽油'、'鲁朗石锅鸡午餐'、'折多山观景停车费'",
+                    },
+                    "note": {
+                        "type": "string",
+                        "description": "可选补充备注",
+                    },
+                    "remaining_range_km": {
+                        "type": "number",
+                        "default": 0,
+                        "description": "可选：加油/充电后或当前仪表显示的预计剩余续航公里数（未提及则填 0）",
+                    },
+                },
+                "required": ["category", "title"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "query_expense_ledger",
+            "description": (
+                "当车主询问这趟自驾一共花了多少钱、某项开销（油费/住宿/餐饮/过路费）汇总明细，或者询问当前车还剩多少公里续航、够不够跑到下个加油站时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "configure_wakeword_mode",
+            "description": (
+                "当车主想开启或关闭类似『小爱同学』的语音唤醒词模式、修改自定义唤醒词（如'开启语音唤醒'、'改成喊小爱同学才答应'、"
+                "'关掉唤醒词直接开口聊'、'唤醒后连续对话设成30秒'）时调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "true 为开启唤醒词模式（需喊唤醒词才听）；false 为切回免唤醒开口即聊模式",
+                    },
+                    "custom_keywords": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：车主指定的自定义唤醒词列表，例如 ['小爱同学', '你好阿瑶']",
+                    },
+                    "follow_avatar": {
+                        "type": "boolean",
+                        "description": "可选：是否同时保留当前数字人角色名字作为唤醒词（默认 true）",
+                    },
+                    "awake_window_sec": {
+                        "type": "number",
+                        "description": "可选：唤醒后免唤醒连续对话保持秒数（0 表示单句指令即答即休眠，默认 25 秒）",
+                    },
+                },
+                "required": ["enabled"],
             },
         },
     },

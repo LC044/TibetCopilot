@@ -10,11 +10,13 @@ from .persona import (
     extract_emotion_and_clean,
 )
 from .slow_brain import SlowBrain
+from .vision_scout import ManeuverAndVisionScout
 
 __all__ = [
     "AttentionGatekeeper",
     "FastBrain",
     "LLMRouterManager",
+    "ManeuverAndVisionScout",
     "PROVIDER_TEMPLATES",
     "PriorityTier",
     "ProactiveCandidate",

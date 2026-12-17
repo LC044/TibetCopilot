@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..roadbook.china_geo_catalog import expand_roadtrip_query_terms, score_text_bm25_hybrid
 from .schema_v2 import connect_memory_db
 
 
@@ -74,7 +75,7 @@ class MemoryRecallEngine:
         return [dict(r) for r in rows]
 
     def build_deterministic_day_summary(self, trip_day: int) -> dict[str, Any] | None:
-        """确定性本地草拟某天的《Day N 共同经历摘要》（离线 L3 无需大模型也能 100% 归纳跨天记忆）。"""
+        """确定性本地草拟某天的《Day N 共同经历摘要》（融合事件时间轴 + 手账胶囊 + 对话，离线 L3 无需大模型也能 100% 归纳跨天记忆）。"""
         with connect_memory_db(self.db_path) as conn:
             caps = conn.execute(
                 "SELECT * FROM memory_capsules WHERE trip_id = ? AND trip_day = ? ORDER BY id ASC",
@@ -84,14 +85,31 @@ class MemoryRecallEngine:
                 "SELECT role, spoken_text FROM dialogue_turns WHERE trip_id = ? AND trip_day = ? ORDER BY id ASC",
                 (self.trip_id, int(trip_day)),
             ).fetchall()
+            tl_events = conn.execute(
+                "SELECT * FROM timeline_events WHERE trip_id = ? AND trip_day = ? ORDER BY id ASC",
+                (self.trip_id, int(trip_day)),
+            ).fetchall()
 
-        if not caps and not turns:
+        if not caps and not turns and not tl_events:
             return None
 
         sections = list(dict.fromkeys(c["section_name"] for c in caps if c["section_name"]))
-        milestones = list(dict.fromkeys(c["nearest_milestone"] for c in caps if c["nearest_milestone"]))
-        max_alt = max([int(c["altitude_m"] or 0) for c in caps] or [0])
-        route_span = " ➔ ".join(sections[:3]) if sections else ("途经 " + "、".join(milestones[:3]) if milestones else "G318 推进段")
+        milestones = list(
+            dict.fromkeys(
+                [c["nearest_milestone"] for c in caps if c["nearest_milestone"]]
+                + [ev["location_name"] for ev in tl_events if ev["location_name"]]
+            )
+        )
+        max_alt = max(
+            [int(c["altitude_m"] or 0) for c in caps]
+            + [int(ev["altitude_m"] or 0) for ev in tl_events]
+            + [0]
+        )
+        route_span = (
+            " ➔ ".join(sections[:3])
+            if sections
+            else ("途经 " + "、".join(milestones[:3]) if milestones else "自驾推进段")
+        )
 
         highlights: list[str] = []
         for c in caps:
@@ -101,6 +119,10 @@ class MemoryRecallEngine:
                 highlights.append(f"在{spot}({c['altitude_m']}m)车主记录「{raw[:36]}」")
             elif c["ai_reflection"]:
                 highlights.append(f"打卡{c['nearest_milestone']}({c['altitude_m']}m)")
+
+        for ev in tl_events:
+            if ev["event_type"] in ("route_change", "maneuver_highlight", "milestone_pass") and len(highlights) < 4:
+                highlights.append(f"{ev['title']}({(ev['summary'] or '')[:32]})")
 
         if not highlights and turns:
             user_lines = [t["spoken_text"] for t in turns if t["role"] == "user" and t["spoken_text"]]
@@ -112,7 +134,7 @@ class MemoryRecallEngine:
 
         summary = (
             f"Day{trip_day}({route_span}，最高海拔{max_alt}m)："
-            + ("；".join(highlights[:3]) or "平稳巡航推进")
+            + ("；".join(highlights[:4]) or "平稳巡航推进")
             + health_note
             + "。"
         )
@@ -134,16 +156,18 @@ class MemoryRecallEngine:
         origin_day: int = 1,
         confidence: float = 0.88,
     ) -> None:
+        scoped_key = mem_key if mem_key.startswith(f"{self.trip_id}:") else f"{self.trip_id}:{mem_key}"
         with connect_memory_db(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO companion_memories (trip_id, category, mem_key, content, origin_day, confidence)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(mem_key) DO UPDATE SET
+                    trip_id = excluded.trip_id,
                     content = excluded.content,
                     confidence = MAX(companion_memories.confidence, excluded.confidence)
                 """,
-                (self.trip_id, category, mem_key, content.strip(), int(origin_day), confidence),
+                (self.trip_id, category, scoped_key, content.strip(), int(origin_day), confidence),
             )
             conn.commit()
 
@@ -218,28 +242,51 @@ class MemoryRecallEngine:
                 "SELECT * FROM memory_capsules WHERE trip_id = ? ORDER BY id DESC LIMIT ?",
                 (self.trip_id, cap_scan_limit),
             ).fetchall()
+            today_tl_rows = conn.execute(
+                """
+                SELECT event_time, title, location_name, altitude_m, summary, photo_path
+                FROM timeline_events
+                WHERE trip_id = ? AND trip_day = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (self.trip_id, int(current_day), 20 if rich_mode else 8),
+            ).fetchall()
 
         today_caps = [dict(r) for r in all_caps if int(r["trip_day"] or 1) == current_day][: (6 if rich_mode else 2)]
         today_ids = {int(c["id"]) for c in today_caps}
 
-        # 关键词 + 高反身体关联评分召回历史 L1 胶囊
-        tokens = [w for w in re.findall(r"[\u4e00-\u9fffA-Za-z0-9]{2,}", user_text) if w not in ("小豆", "我们", "前面", "现在", "一下", "什么")]
-        wants_past = any(k in user_text for k in ("昨天", "前天", "之前", "上次", "记得", "聊过", "拍过", "第几天", "一路", "回忆"))
+        # BM25 + 领域同义词簇 + 高反身体关联混合评分召回历史 L1 胶囊（解决口语提问与历史原话用词不一致漏召回）
+        exact_terms, synonym_terms = expand_roadtrip_query_terms(user_text)
+        wants_past = any(
+            k in user_text for k in ("昨天", "前天", "之前", "上次", "记得", "聊过", "拍过", "第几天", "一路", "回忆", "那会儿", "那天")
+        )
 
-        scored_caps: list[tuple[int, dict[str, Any]]] = []
-        for r in all_caps:
+        blobs = [
+            f"{r['nearest_milestone'] or ''} {r['section_name'] or ''} {r['user_raw_text'] or ''} {r['ai_reflection'] or ''} {r['tags'] or ''}"
+            for r in all_caps
+        ]
+        doc_freq: dict[str, int] = {}
+        for term in exact_terms:
+            tl = term.lower()
+            doc_freq[tl] = sum(1 for b in blobs if tl in b.lower())
+
+        scored_caps: list[tuple[float, dict[str, Any]]] = []
+        for r, blob in zip(all_caps, blobs):
             c = dict(r)
-            score = 0
-            blob = f"{c.get('nearest_milestone','')} {c.get('section_name','')} {c.get('user_raw_text','')} {c.get('tags','')}"
-            for tk in tokens:
-                if tk in blob:
-                    score += 4
+            score = score_text_bm25_hybrid(
+                blob,
+                exact_terms=exact_terms,
+                synonym_terms=synonym_terms,
+                doc_freq=doc_freq,
+                total_docs=max(1, len(all_caps)),
+            )
             if current_alt_m >= 3950 and c.get("mood_or_health_tag") == "mild_ams":
-                score += 3
+                score += 3.0
             if wants_past and int(c.get("trip_day", 1)) < current_day:
-                score += 3
+                score += 3.0
             if is_proactive_icebreak and int(c.get("importance", 3)) >= 4:
-                score += 2
+                score += 2.0
             if score > 0:
                 scored_caps.append((score, c))
 
@@ -277,6 +324,17 @@ class MemoryRecallEngine:
             prompt_sections.append("[L3 车主画像与共同梗库]\n" + "\n".join(p_lines))
 
         text_clip = 160 if rich_mode else 64
+        if today_tl_rows:
+            tl_lines = []
+            for ev in reversed(today_tl_rows):
+                hhmm = str(ev["event_time"] or "")[-8:-3] or "--:--"
+                pic_tag = "📷" if ev["photo_path"] else ""
+                tl_lines.append(
+                    f"- {hhmm} [{ev['title']}] @{ev['location_name']}({int(ev['altitude_m'] or 0)}m){pic_tag}: {(ev['summary'] or '')[: (115 if rich_mode else 58)]}"
+                )
+            prompt_sections.append(
+                f"[今日 Day{current_day} 事件时间轴（可调用 recall_timeline_moment 查原话与照片）]\n" + "\n".join(tl_lines)
+            )
         if rich_mode and today_caps:
             t_lines = [
                 f"- [{c.get('created_at','')[-8:]}] @{c['nearest_milestone']}({c['altitude_m']}m): 车主记「{(c['user_raw_text'] or c['ai_reflection'] or '')[:text_clip]}」"

@@ -1,14 +1,11 @@
 <script setup lang="ts">
 /**
- * 非阻塞式「多任务大模型省钱路由设置 & 发车前全栈模块自检」双标签内联抽屉：
- * - 严格遵守 AGENTS.md 零阻塞弹窗与 OLED 暗黑防眩光红线；
- * - 支持在界面直接为 4 类不同任务配置不同厂商/规格的大模型以节约成本：
- *   1) 日常语音对话 & 工具调用 (高频主模型，支持任意 OpenAI 兼容接口或纯本地免费模式)
- *   2) 车窗拍照看雪山 & 路况 (支持一键复用多模态主模型、单独指定高精视觉模型、或走本地免费多模态)
- *   3) 慢脑后台记忆提炼 & 编年史润色 (默认走本地免费模型 0 账单，也可指定免费/低价 Flash 小模型)
- *   4) L3 川藏无人区断网 & 首包超时熔断本地兜底引擎
+ * 车规级双栏「系统设置中心」模态面板 (PreflightDrawer)：
+ * - 左侧清晰分为 5 大分类：旅程与路线 / 偏好与攻略 / 黑匣子存储 / 大模型路由 / 系统发车自检；
+ * - 严格遵守 AGENTS.md 零阻塞弹窗、OLED 深色防眩光与 100% 本地矢量图标规范。
  */
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import HudIcon, { stripEmoji, type HudIconName } from './HudIcon.vue'
 import type { PreflightReport } from '../composables/useCopilotWs'
 
 interface ProviderTemplate {
@@ -28,25 +25,335 @@ interface SlotTestResult {
   text: string
 }
 
+type SectionId = 'trip' | 'persona' | 'vocab' | 'archive' | 'models' | 'preflight'
+
 const props = defineProps<{
   report: PreflightReport | null
   gpsSource: 'phone_push' | 'usb_serial' | 'mock_g318'
+  initialTab?: 'trip' | 'vocab' | 'models' | 'preflight'
 }>()
 
 const emit = defineEmits<{
   (e: 'close'): void
+  (e: 'tripUpdated'): void
 }>()
 
-const activeTab = ref<'models' | 'preflight'>('models')
+const activeSection = ref<SectionId>(props.initialTab || 'trip')
 const copiedKey = ref<string>('')
 const testNote = ref<string>('')
 const announcing = ref<boolean>(false)
 
+const NAV_ITEMS = computed<
+  Array<{ id: SectionId; icon: HudIconName; title: string; sub: string; badge?: string; badgeWarn?: boolean }>
+>(() => {
+  const pf = props.report
+  return [
+    { id: 'trip', icon: 'waypoint', title: '旅程与路线', sub: '多档案 · 路线模板 · 离线补给' },
+    { id: 'persona', icon: 'book', title: '偏好与攻略', sub: '搭话频率 · 路书知识库' },
+    { id: 'vocab', icon: 'mic', title: '语音词库', sub: '识别热词 · 错词纠正 · 读音' },
+    { id: 'archive', icon: 'film', title: '黑匣子存储', sub: '轨迹延时 · 发车初始化' },
+    { id: 'models', icon: 'sliders', title: '大模型路由', sub: '5 任务分流 · 离线保底' },
+    {
+      id: 'preflight',
+      icon: 'shield',
+      title: '发车自检',
+      sub: '模块连通 · 手机定位直推',
+      badge: pf ? `${pf.ready_count}/${pf.total_count}` : undefined,
+      badgeWarn: pf ? !pf.all_ready : false,
+    },
+  ]
+})
+
+const isTripGroupSection = computed(() =>
+  ['trip', 'persona', 'archive'].includes(activeSection.value),
+)
+
+const currentSectionMeta = computed(
+  () => NAV_ITEMS.value.find((x) => x.id === activeSection.value) || NAV_ITEMS.value[0],
+)
+
+// ==================== 旅程规划、攻略导入 & 黑匣子存储状态 ====================
+interface TripListEntry {
+  trip_id: string
+  trip_title: string
+  origin_name: string
+  destination_name: string
+  current_day: number
+  started_date: string
+  vehicle_name: string
+}
+
+interface RouteTemplateItem {
+  id: string
+  label: string
+  origin: string
+  destination: string
+}
+
+const tripsList = ref<TripListEntry[]>([])
+const routeTemplates = ref<RouteTemplateItem[]>([])
+const activeTripId = ref<string>('')
+const savingTrip = ref<boolean>(false)
+const tripBanner = ref<{ ok: boolean; msg: string } | null>(null)
+const showCreateTripForm = ref<boolean>(false)
+const confirmResetStep = ref<boolean>(false)
+const resettingTrip = ref<boolean>(false)
+
+const newTripForm = reactive({
+  trip_title: '',
+  origin_name: '西安',
+  destination_name: '敦煌',
+  vehicle_name: '我的自驾座驾',
+  template_id: '',
+})
+
+const tripForm = reactive({
+  trip_id: '',
+  trip_title: '西安自驾川藏南线 G318 至拉萨',
+  origin_name: '西安',
+  destination_name: '拉萨',
+  vehicle_name: '捷途旅行者 2.0T',
+  started_date: '',
+  current_day: 1,
+  auto_day_rollover: true,
+  route_mode: 'preset_g318',
+  route_summary: '',
+  proactivity_level: 'standard_buddy' as 'quiet_guard' | 'standard_buddy' | 'lively_bestie',
+  enable_vision_scout: true,
+  custom_persona_prompt: '',
+  custom_guide_doc: '',
+  archive_dir: '',
+  timelapse_interval_sec: 20,
+  timelapse_min_free_gb: 2.0,
+  timelapse_skip_dark: true,
+  timelapse_camera_mode: 'front' as 'front' | 'cycle_all',
+  gps_dense_interval_sec: 2.5,
+})
+
+const prefetchingCorridor = ref<boolean>(false)
+const corridorPoiStats = reactive({
+  total_pois: 0,
+  amap_online_pois: 0,
+})
+
+const archiveInfo = reactive({
+  effective_archive_dir: 'data/trips',
+  disk_free_gb: 0,
+  disk_total_gb: 0,
+  today_gps_points: 0,
+  total_gps_points: 0,
+  today_timelapse_count: 0,
+  total_timelapse_count: 0,
+  skipped_dark_frames: 0,
+  evicted_quota_frames: 0,
+})
+
+function applyTripProfilePayload(data: any) {
+  if (Array.isArray(data.trips)) tripsList.value = data.trips
+  if (data.active_trip_id) activeTripId.value = data.active_trip_id
+  if (data.archive_stats) Object.assign(archiveInfo, data.archive_stats)
+  const p = data.active_profile
+  if (!p) return
+  activeTripId.value = p.trip_id || activeTripId.value
+  tripForm.trip_id = p.trip_id || ''
+  tripForm.trip_title = p.trip_title || ''
+  tripForm.origin_name = p.origin_name || ''
+  tripForm.destination_name = p.destination_name || ''
+  tripForm.vehicle_name = p.vehicle_name || ''
+  tripForm.started_date = p.started_date || ''
+  tripForm.current_day = Number(p.current_day || 1)
+  tripForm.auto_day_rollover = Boolean(p.auto_day_rollover)
+  tripForm.route_mode = p.route_mode || 'custom'
+  tripForm.route_summary = p.route_summary || ''
+  tripForm.proactivity_level = p.proactivity_level || 'standard_buddy'
+  tripForm.enable_vision_scout = p.enable_vision_scout !== false
+  tripForm.custom_persona_prompt = p.custom_persona_prompt || ''
+  tripForm.custom_guide_doc = p.custom_guide_doc || ''
+  tripForm.archive_dir = p.archive_dir || ''
+  tripForm.timelapse_interval_sec = Number(p.timelapse_interval_sec ?? 20)
+  tripForm.timelapse_min_free_gb = Number(p.timelapse_min_free_gb ?? 2.0)
+  tripForm.timelapse_skip_dark = p.timelapse_skip_dark !== false
+  tripForm.timelapse_camera_mode = p.timelapse_camera_mode === 'cycle_all' ? 'cycle_all' : 'front'
+  tripForm.gps_dense_interval_sec = Number(p.gps_dense_interval_sec ?? 2.5)
+  if (p.corridor_pois) {
+    corridorPoiStats.total_pois = Number(p.corridor_pois.total_pois || 0)
+    corridorPoiStats.amap_online_pois = Number(p.corridor_pois.amap_online_pois || 0)
+  }
+  if (Array.isArray(p.templates)) routeTemplates.value = p.templates
+}
+
+async function prefetchRouteCorridorPack() {
+  prefetchingCorridor.value = true
+  tripBanner.value = null
+  try {
+    const res = await fetch('/api/trips/prefetch_corridor', { method: 'POST' })
+    const data = await res.json()
+    if (data.ok) {
+      applyTripProfilePayload(data)
+      const onlineTag =
+        data.amap_online_pois > 0
+          ? `含高德实测站点 ${data.amap_online_pois} 处 + ${data.weather_cities_cached || 0} 城天气`
+          : '已生成沿途离线市县补给底座'
+      tripBanner.value = {
+        ok: true,
+        msg: `已缓存离线补给包：共 ${data.total_pois} 处油站/快充/医院（${onlineTag}）`,
+      }
+      emit('tripUpdated')
+    }
+  } catch {
+    tripBanner.value = { ok: false, msg: '沿途补给包预缓存请求异常' }
+  } finally {
+    prefetchingCorridor.value = false
+  }
+}
+
+async function fetchTripsData() {
+  try {
+    const res = await fetch('/api/trips')
+    if (res.ok) {
+      const data = await res.json()
+      applyTripProfilePayload(data)
+    }
+  } catch {}
+}
+
+async function saveTripProfile() {
+  savingTrip.value = true
+  tripBanner.value = null
+  try {
+    const res = await fetch('/api/trips/profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...tripForm }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      applyTripProfilePayload(data)
+      tripBanner.value = { ok: true, msg: '旅程档案、攻略偏好与黑匣子配置已保存生效' }
+      emit('tripUpdated')
+      setTimeout(() => {
+        if (tripBanner.value?.ok) tripBanner.value = null
+      }, 3600)
+    } else {
+      tripBanner.value = { ok: false, msg: '保存失败，请检查输入参数' }
+    }
+  } catch {
+    tripBanner.value = { ok: false, msg: '保存请求异常' }
+  } finally {
+    savingTrip.value = false
+  }
+}
+
+async function switchActiveTrip(tid: string) {
+  if (!tid || tid === activeTripId.value) return
+  try {
+    const res = await fetch('/api/trips/switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ trip_id: tid }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      applyTripProfilePayload(data)
+      await fetchTripsData()
+      tripBanner.value = { ok: true, msg: `已切换至旅程「${data.active_profile?.trip_title}」` }
+      emit('tripUpdated')
+    }
+  } catch {}
+}
+
+async function submitCreateTrip() {
+  try {
+    const res = await fetch('/api/trips/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        trip_title: newTripForm.trip_title || `${newTripForm.origin_name}自驾至${newTripForm.destination_name}`,
+        origin_name: newTripForm.origin_name,
+        destination_name: newTripForm.destination_name,
+        vehicle_name: newTripForm.vehicle_name,
+        template_id: newTripForm.template_id,
+      }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      showCreateTripForm.value = false
+      newTripForm.trip_title = ''
+      applyTripProfilePayload(data)
+      await fetchTripsData()
+      tripBanner.value = { ok: true, msg: `已创建并激活新旅程「${data.active_profile?.trip_title}」` }
+      emit('tripUpdated')
+    }
+  } catch {}
+}
+
+async function applyRouteTemplate(templateId: string) {
+  try {
+    const res = await fetch('/api/trips/template', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ template_id: templateId }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      await fetchTripsData()
+      tripBanner.value = {
+        ok: true,
+        msg: `已套用路线模板「${data.active_profile?.trip_title}」，领航仪表已同步更新`,
+      }
+      emit('tripUpdated')
+    }
+  } catch {}
+}
+
+async function executeDepartureReset() {
+  resettingTrip.value = true
+  try {
+    const res = await fetch('/api/trips/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ started_date: tripForm.started_date || undefined }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      confirmResetStep.value = false
+      await fetchTripsData()
+      tripBanner.value = {
+        ok: true,
+        msg: '正式发车初始化完成：测试数据已清空并重置为 Day 1（声纹与模型密钥均已保留）',
+      }
+      emit('tripUpdated')
+    }
+  } catch {
+  } finally {
+    resettingTrip.value = false
+  }
+}
+
+function handleTextFileImport(event: Event, targetField: 'custom_persona_prompt' | 'custom_guide_doc') {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+  const reader = new FileReader()
+  reader.onload = () => {
+    const content = typeof reader.result === 'string' ? reader.result : ''
+    tripForm[targetField] = content
+    tripBanner.value = {
+      ok: true,
+      msg: `已载入「${file.name}」(${content.length} 字)，点击右上角『保存配置』即可生效`,
+    }
+    input.value = ''
+  }
+  reader.readAsText(file, 'utf-8')
+}
+
+// ==================== 5 任务大模型路由状态 ====================
 const loadingConfig = ref<boolean>(false)
 const savingConfig = ref<boolean>(false)
 const saveBanner = ref<{ ok: boolean; msg: string } | null>(null)
 const templates = ref<ProviderTemplate[]>([])
 const installedLocalModels = ref<string[]>([])
+const activeMacroPreset = ref<'' | 'unified_single' | 'cost_split' | 'pure_local'>('')
 
 const form = reactive({
   chat: {
@@ -81,6 +388,16 @@ const form = reactive({
     api_key_masked: '',
     clear_api_key: false,
   },
+  scout: {
+    mode: 'local_only' as 'local_only' | 'inherit_chat' | 'custom',
+    provider_label: '本地离线引擎',
+    base_url: 'http://127.0.0.1:11434/v1',
+    model: 'qwen3.5:9b',
+    api_key: '',
+    has_api_key: false,
+    api_key_masked: '',
+    clear_api_key: false,
+  },
   offline: {
     base_url: 'http://127.0.0.1:11434/v1',
     model: 'qwen3.5:9b',
@@ -88,10 +405,11 @@ const form = reactive({
   },
 })
 
-const slotTests = reactive<Record<'chat' | 'vision' | 'background' | 'offline', SlotTestResult>>({
+const slotTests = reactive<Record<'chat' | 'vision' | 'background' | 'scout' | 'offline', SlotTestResult>>({
   chat: { testing: false, text: '' },
   vision: { testing: false, text: '' },
   background: { testing: false, text: '' },
+  scout: { testing: false, text: '' },
   offline: { testing: false, text: '' },
 })
 
@@ -132,6 +450,16 @@ function applyServerConfig(data: any) {
     form.background.api_key_masked = s.background.api_key_masked || ''
     form.background.api_key = ''
     form.background.clear_api_key = false
+  }
+  if (s.scout) {
+    form.scout.mode = s.scout.mode || 'local_only'
+    form.scout.provider_label = s.scout.provider_label || ''
+    form.scout.base_url = s.scout.base_url || ''
+    form.scout.model = s.scout.model || 'qwen3.5:9b'
+    form.scout.has_api_key = Boolean(s.scout.has_api_key)
+    form.scout.api_key_masked = s.scout.api_key_masked || ''
+    form.scout.api_key = ''
+    form.scout.clear_api_key = false
   }
   if (s.offline) {
     form.offline.base_url = s.offline.base_url || 'http://127.0.0.1:11434/v1'
@@ -182,6 +510,14 @@ function buildSlotsPayload() {
       api_key: form.background.api_key,
       clear_api_key: form.background.clear_api_key,
     },
+    scout: {
+      mode: form.scout.mode,
+      provider_label: form.scout.provider_label,
+      base_url: form.scout.base_url,
+      model: form.scout.model,
+      api_key: form.scout.api_key,
+      clear_api_key: form.scout.clear_api_key,
+    },
     offline: {
       base_url: form.offline.base_url,
       model: form.offline.model,
@@ -202,12 +538,12 @@ async function saveLlmConfig() {
     const data = await res.json()
     if (data.ok) {
       applyServerConfig(data)
-      saveBanner.value = { ok: true, msg: '✅ 多任务模型路由已保存并立即生效！' }
+      saveBanner.value = { ok: true, msg: '5 任务模型路由配置已保存并热生效' }
       setTimeout(() => {
         if (saveBanner.value?.ok) saveBanner.value = null
       }, 3600)
     } else {
-      saveBanner.value = { ok: false, msg: '保存失败，请检查网络或服务状态' }
+      saveBanner.value = { ok: false, msg: '保存失败，请检查服务状态' }
     }
   } catch {
     saveBanner.value = { ok: false, msg: '保存请求异常，请稍后重试' }
@@ -216,9 +552,9 @@ async function saveLlmConfig() {
   }
 }
 
-async function testSlot(slot: 'chat' | 'vision' | 'background' | 'offline') {
+async function testSlot(slot: 'chat' | 'vision' | 'background' | 'scout' | 'offline') {
   slotTests[slot].testing = true
-  slotTests[slot].text = '测速中...'
+  slotTests[slot].text = '测速中…'
   try {
     const draftSlots = buildSlotsPayload()
     const res = await fetch('/api/llm/test', {
@@ -232,20 +568,20 @@ async function testSlot(slot: 'chat' | 'vision' | 'background' | 'offline') {
     const data = await res.json()
     if (data.ok) {
       slotTests[slot].ok = true
-      slotTests[slot].text = `✅ ${data.latency_ms}ms · ${data.model}`
+      slotTests[slot].text = `${data.latency_ms}ms · ${data.model}`
     } else {
       slotTests[slot].ok = false
-      slotTests[slot].text = `⚠️ ${data.error || '连接失败'}`
+      slotTests[slot].text = data.error || '连接失败'
     }
   } catch {
     slotTests[slot].ok = false
-    slotTests[slot].text = '⚠️ 请求超时或后端未响应'
+    slotTests[slot].text = '请求超时'
   } finally {
     slotTests[slot].testing = false
   }
 }
 
-function applyTemplateToSlot(slot: 'chat' | 'vision' | 'background', tpl: ProviderTemplate) {
+function applyTemplateToSlot(slot: 'chat' | 'vision' | 'background' | 'scout', tpl: ProviderTemplate) {
   if (slot === 'chat') {
     form.chat.mode = 'cloud'
     form.chat.provider_label = tpl.label.split(' ')[0]
@@ -268,55 +604,65 @@ function applyTemplateToSlot(slot: 'chat' | 'vision' | 'background', tpl: Provid
     form.background.base_url = tpl.base_url
     form.background.model = tpl.recommended_cheap_model
     slotTests.background.text = ''
+  } else if (slot === 'scout') {
+    form.scout.mode = 'custom'
+    form.scout.provider_label = tpl.label.split(' ')[0]
+    form.scout.base_url = tpl.base_url
+    form.scout.model = tpl.recommended_unified_model
+    slotTests.scout.text = ''
   }
 }
 
 function applyMacroPreset(kind: 'unified_single' | 'cost_split' | 'pure_local') {
+  activeMacroPreset.value = kind
   if (kind === 'unified_single') {
     form.chat.mode = 'cloud'
     form.chat.supports_vision = true
     form.vision.mode = 'inherit_chat'
     form.background.mode = 'local_only'
+    form.scout.mode = 'local_only'
     saveBanner.value = {
       ok: true,
-      msg: '已切换为「单全模态模型全包」：只填下方1套主模型参数即可通吃聊天与看图，后台记忆走本地0费用（点保存生效）',
+      msg: '已套用「单全模态模型全包」：仅需配置主对话模型即可兼顾看图，慢脑与观察哨走本地免费（请点右上角保存）',
     }
   } else if (kind === 'cost_split') {
     form.chat.mode = 'cloud'
     form.vision.mode = 'custom'
     form.background.mode = 'local_only'
+    form.scout.mode = 'local_only'
     saveBanner.value = {
       ok: true,
-      msg: '已切换为「分任务省钱混搭」：高频聊天用低价模型，仅拍照时按需调视觉模型，后台走本地免费（点保存生效）',
+      msg: '已套用「分任务混搭省钱」：高频对话用低价文本模型，仅拍照时按需调视觉模型（请点右上角保存）',
     }
   } else {
     form.chat.mode = 'local_only'
     form.vision.mode = 'local_only'
     form.background.mode = 'local_only'
+    form.scout.mode = 'local_only'
     saveBanner.value = {
       ok: true,
-      msg: '已切换为「100%纯本地零费用」：所有对话、看图与记忆提炼全部使用本地模型，0云端账单（点保存生效）',
+      msg: '已套用「纯本地零费用」：所有对话、看图与后台任务均由本地 Ollama 驱动（请点右上角保存）',
     }
   }
 }
 
-function markClearKey(slot: 'chat' | 'vision' | 'background') {
+function markClearKey(slot: 'chat' | 'vision' | 'background' | 'scout') {
   form[slot].api_key = ''
   form[slot].has_api_key = false
   form[slot].api_key_masked = ''
   form[slot].clear_api_key = true
 }
 
-function keyPlaceholder(slot: 'chat' | 'vision' | 'background', allowInheritHint = false): string {
+function keyPlaceholder(slot: 'chat' | 'vision' | 'background' | 'scout', allowInheritHint = false): string {
   const s = form[slot]
   if (s.clear_api_key) return '保存后将清空已存密钥，也可直接粘贴新 Key'
   if (s.has_api_key && s.api_key_masked) {
     return `已存密钥 ${s.api_key_masked}（留空保持不变，粘贴新 Key 覆盖）`
   }
   if (allowInheritHint) {
-    return '粘贴 API Key（若与主对话模型同一平台可留空自动共用）'
+    return '粘贴 API Key（与主对话同平台可留空自动共用）'
   }
-  return '粘贴任意 OpenAI 兼容平台 API Key (sk-...)'
+  return '粘贴 OpenAI 兼容平台 API Key (sk-...)'
 }
 
 async function copyUrl(text: string, key: string) {
@@ -327,7 +673,7 @@ async function copyUrl(text: string, key: string) {
       if (copiedKey.value === key) copiedKey.value = ''
     }, 2200)
   } catch {
-    copiedKey.value = '请手动长按选中复制'
+    copiedKey.value = '请长按复制'
     setTimeout(() => (copiedKey.value = ''), 2500)
   }
 }
@@ -359,7 +705,7 @@ async function sendSamplePhoneGps() {
     })
     const data = await res.json()
     if (data.ok) {
-      testNote.value = `已收到手机直推包 (#${data.packets_received} · 海拔 ${data.altitude_m}m)`
+      testNote.value = `已收到手机直推测试包 (#${data.packets_received} · 海拔 ${data.altitude_m}m)`
       setTimeout(() => (testNote.value = ''), 3200)
     }
   } catch {}
@@ -372,950 +718,2726 @@ async function resumeSimCruise() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scenario: 'zheduoshan', speed_multiplier: 8 }),
     })
-    testNote.value = '已切回桌面仿真巡航'
+    testNote.value = '已恢复仿真巡航轨迹'
     setTimeout(() => (testNote.value = ''), 2400)
   } catch {}
 }
 
+function handleKeydown(ev: KeyboardEvent) {
+  if (ev.key === 'Escape') emit('close')
+}
+
+// ==================== 语音识别热词纠偏 & TTS 多音字读音词库状态 ====================
+const vocabBanner = ref<{ ok: boolean; msg: string } | null>(null)
+const asrVocab = reactive({
+  auto_route_hotwords: true,
+  hotwords: [] as string[],
+  replacements: {} as Record<string, string>,
+  route_hotword_count: 0,
+  route_hotwords_sample: [] as string[],
+})
+const newHotwordsInput = ref('')
+const newWrongWord = ref('')
+const newRightWord = ref('')
+const testSampleInput = ref('你好小度，前面到哲多山崖口和鲁郎石锅鸡还有多远')
+const testSampleOutput = ref('')
+
+const ttsLexicon = reactive({
+  builtin_count: 0,
+  custom_entries: {} as Record<string, string>,
+})
+const newTtsWord = ref('')
+const newTtsPron = ref('')
+
+function showVocabNote(msg: string, ok = true) {
+  vocabBanner.value = { ok, msg }
+  setTimeout(() => {
+    if (vocabBanner.value?.msg === msg) vocabBanner.value = null
+  }, 3600)
+}
+
+function applyAsrVocabPayload(data: any) {
+  if (!data) return
+  asrVocab.auto_route_hotwords = data.auto_route_hotwords !== false
+  asrVocab.hotwords = Array.isArray(data.hotwords) ? data.hotwords : []
+  asrVocab.replacements = data.replacements && typeof data.replacements === 'object' ? data.replacements : {}
+  asrVocab.route_hotword_count = Number(data.route_hotword_count || 0)
+  asrVocab.route_hotwords_sample = Array.isArray(data.route_hotwords_sample) ? data.route_hotwords_sample : []
+}
+
+async function fetchVocabData() {
+  try {
+    const [asrRes, ttsRes] = await Promise.all([
+      fetch('/api/audio/asr_vocab'),
+      fetch('/api/tts/lexicon'),
+    ])
+    if (asrRes.ok) applyAsrVocabPayload(await asrRes.json())
+    if (ttsRes.ok) {
+      const td = await ttsRes.json()
+      ttsLexicon.builtin_count = Number(td.builtin_count || 0)
+      ttsLexicon.custom_entries = td.custom_entries || {}
+    }
+  } catch {}
+}
+
+async function submitAddHotwords() {
+  const raw = newHotwordsInput.value.trim()
+  if (!raw) return
+  try {
+    const res = await fetch('/api/audio/asr_vocab', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ raw_text: raw }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      applyAsrVocabPayload(data)
+      newHotwordsInput.value = ''
+      showVocabNote('已添加至语音识别词库并立即热生效')
+    }
+  } catch {
+    showVocabNote('添加热词请求失败', false)
+  }
+}
+
+async function submitAddReplacement() {
+  const w = newWrongWord.value.trim()
+  const r = newRightWord.value.trim()
+  if (!w || !r) return
+  try {
+    const res = await fetch('/api/audio/asr_vocab', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ replacements: { [w]: r } }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      applyAsrVocabPayload(data)
+      newWrongWord.value = ''
+      newRightWord.value = ''
+      showVocabNote(`已添加定向纠错：${w} → ${r}`)
+    }
+  } catch {
+    showVocabNote('保存纠错规则失败', false)
+  }
+}
+
+async function toggleAutoRouteHotwords() {
+  const next = !asrVocab.auto_route_hotwords
+  try {
+    const res = await fetch('/api/audio/asr_vocab', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_route_hotwords: next }),
+    })
+    const data = await res.json()
+    if (data.ok) applyAsrVocabPayload(data)
+  } catch {}
+}
+
+async function removeHotword(word: string) {
+  try {
+    const res = await fetch(`/api/audio/asr_vocab?word=${encodeURIComponent(word)}`, { method: 'DELETE' })
+    const data = await res.json()
+    if (data.ok) applyAsrVocabPayload(data)
+  } catch {}
+}
+
+async function removeReplacement(wrongKey: string) {
+  try {
+    const res = await fetch(`/api/audio/asr_vocab?wrong_key=${encodeURIComponent(wrongKey)}`, { method: 'DELETE' })
+    const data = await res.json()
+    if (data.ok) applyAsrVocabPayload(data)
+  } catch {}
+}
+
+async function runAsrVocabTest() {
+  const txt = testSampleInput.value.trim()
+  if (!txt) return
+  try {
+    const res = await fetch('/api/audio/asr_vocab/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: txt }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      testSampleOutput.value = data.corrected
+    }
+  } catch {}
+}
+
+async function submitTtsPron(preview = false) {
+  const w = newTtsWord.value.trim()
+  const p = newTtsPron.value.trim()
+  if (!w || !p) return
+  try {
+    const res = await fetch('/api/tts/lexicon', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entries: { [w]: p }, preview }),
+    })
+    const data = await res.json()
+    if (data.ok) {
+      ttsLexicon.custom_entries = data.custom_entries || {}
+      newTtsWord.value = ''
+      newTtsPron.value = ''
+      showVocabNote(`已更新副驾播报读音：${w} → 读作「${p}」`)
+    }
+  } catch {}
+}
+
+async function removeTtsPron(word: string) {
+  try {
+    const res = await fetch(`/api/tts/lexicon?word=${encodeURIComponent(word)}`, { method: 'DELETE' })
+    const data = await res.json()
+    if (data.ok) ttsLexicon.custom_entries = data.custom_entries || {}
+  } catch {}
+}
+
 onMounted(() => {
+  void fetchTripsData()
   void fetchLlmConfig()
+  void fetchVocabData()
+  window.addEventListener('keydown', handleKeydown)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', handleKeydown)
 })
 </script>
 
 <template>
-  <section class="preflight-panel">
-    <!-- 顶部标签切换栏 + 保存/收起 -->
-    <div class="pf-header">
-      <div class="pf-tabs">
-        <button
-          class="tab-pill"
-          :class="{ active: activeTab === 'models' }"
-          @click="activeTab = 'models'"
-        >
-          🧠 大模型路由设置 (分任务省钱)
-        </button>
-        <button
-          class="tab-pill"
-          :class="{ active: activeTab === 'preflight' }"
-          @click="activeTab = 'preflight'"
-        >
-          🩺 发车模块自检
-          <template v-if="report">({{ report.ready_count }}/{{ report.total_count }})</template>
-        </button>
-      </div>
+  <Teleport to="body">
+    <div class="settings-backdrop" @click.self="emit('close')">
+      <section class="settings-modal" role="dialog" aria-label="系统设置中心">
+        <!-- ==================== 左侧一级导航侧栏 ==================== -->
+        <aside class="settings-sidebar">
+          <div class="sidebar-brand">
+            <HudIcon name="settings" :size="18" class="brand-icon" />
+            <div>
+              <div class="brand-title">座舱设置中心</div>
+              <div class="brand-sub">{{ tripForm.origin_name }} → {{ tripForm.destination_name }}</div>
+            </div>
+          </div>
 
-      <div class="pf-actions">
-        <button
-          v-if="activeTab === 'models'"
-          class="pf-btn save"
-          :disabled="savingConfig"
-          @click="saveLlmConfig"
-        >
-          {{ savingConfig ? '保存中...' : '💾 保存路由设置' }}
-        </button>
-        <button
-          v-if="activeTab === 'preflight'"
-          class="pf-btn accent"
-          :disabled="announcing"
-          @click="triggerAiVoiceAnnounce"
-        >
-          🔊 语音播报自检
-        </button>
-        <button class="pf-close" @click="emit('close')">收起 ✕</button>
-      </div>
+          <nav class="sidebar-nav">
+            <button
+              v-for="item in NAV_ITEMS"
+              :key="item.id"
+              type="button"
+              class="nav-item"
+              :class="{ active: activeSection === item.id }"
+              @click="activeSection = item.id"
+            >
+              <HudIcon :name="item.icon" :size="17" class="nav-icon" />
+              <div class="nav-texts">
+                <div class="nav-row">
+                  <span class="nav-title">{{ item.title }}</span>
+                  <span
+                    v-if="item.badge"
+                    class="nav-badge tabular-nums"
+                    :class="{ warn: item.badgeWarn }"
+                  >
+                    {{ item.badge }}
+                  </span>
+                </div>
+                <span class="nav-sub">{{ item.sub }}</span>
+              </div>
+            </button>
+          </nav>
+
+          <div class="sidebar-footer">
+            <button type="button" class="back-btn" @click="emit('close')">
+              <HudIcon name="close" :size="15" />
+              <span>返回行车仪表</span>
+            </button>
+          </div>
+        </aside>
+
+        <!-- ==================== 右侧规整配置工作区 ==================== -->
+        <div class="settings-main">
+          <!-- 固定顶栏：当前分类标题 + 主操作按钮 -->
+          <header class="main-header">
+            <div class="mh-left">
+              <h2>{{ currentSectionMeta.title }}</h2>
+              <span class="mh-sub">{{ currentSectionMeta.sub }}</span>
+            </div>
+
+            <div class="mh-actions">
+              <button
+                v-if="isTripGroupSection"
+                type="button"
+                class="btn-primary"
+                :disabled="savingTrip"
+                @click="saveTripProfile"
+              >
+                <HudIcon name="check" :size="15" />
+                <span>{{ savingTrip ? '保存中…' : '保存配置' }}</span>
+              </button>
+              <button
+                v-else-if="activeSection === 'models'"
+                type="button"
+                class="btn-primary"
+                :disabled="savingConfig"
+                @click="saveLlmConfig"
+              >
+                <HudIcon name="check" :size="15" />
+                <span>{{ savingConfig ? '保存中…' : '保存模型路由' }}</span>
+              </button>
+              <button
+                v-else-if="activeSection === 'preflight'"
+                type="button"
+                class="btn-accent"
+                :disabled="announcing"
+                @click="triggerAiVoiceAnnounce"
+              >
+                <HudIcon name="volume" :size="15" />
+                <span>{{ announcing ? '播报中…' : '语音播报自检' }}</span>
+              </button>
+
+              <button type="button" class="icon-close-btn" title="关闭设置 (Esc)" @click="emit('close')">
+                <HudIcon name="close" :size="18" />
+              </button>
+            </div>
+          </header>
+
+          <!-- 状态提示横幅 -->
+          <div
+            v-if="isTripGroupSection && tripBanner"
+            class="toast-banner"
+            :class="{ err: !tripBanner.ok }"
+          >
+            <HudIcon :name="tripBanner.ok ? 'check' : 'alert'" :size="15" />
+            <span>{{ stripEmoji(tripBanner.msg) }}</span>
+          </div>
+          <div
+            v-if="activeSection === 'models' && saveBanner"
+            class="toast-banner"
+            :class="{ err: !saveBanner.ok }"
+          >
+            <HudIcon :name="saveBanner.ok ? 'check' : 'alert'" :size="15" />
+            <span>{{ stripEmoji(saveBanner.msg) }}</span>
+          </div>
+          <div
+            v-if="activeSection === 'vocab' && vocabBanner"
+            class="toast-banner"
+            :class="{ err: !vocabBanner.ok }"
+          >
+            <HudIcon :name="vocabBanner.ok ? 'check' : 'alert'" :size="15" />
+            <span>{{ vocabBanner.msg }}</span>
+          </div>
+
+          <div class="main-scroll">
+            <!-- ==================== 分页 1: 旅程与路线 ==================== -->
+            <template v-if="activeSection === 'trip'">
+              <!-- 分组 A: 旅程档案切换与新建 -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>旅程档案管理</h3>
+                    <p>支持多段独立旅程切换，行车途中可直接语音口头改道</p>
+                  </div>
+                  <button
+                    type="button"
+                    class="btn-secondary"
+                    @click="showCreateTripForm = !showCreateTripForm"
+                  >
+                    <HudIcon :name="showCreateTripForm ? 'close' : 'plus'" :size="14" />
+                    <span>{{ showCreateTripForm ? '取消新建' : '新建旅程' }}</span>
+                  </button>
+                </div>
+
+                <div v-if="tripsList.length > 0" class="chip-list">
+                  <button
+                    v-for="t in tripsList"
+                    :key="t.trip_id"
+                    type="button"
+                    class="choice-chip"
+                    :class="{ active: t.trip_id === activeTripId }"
+                    @click="switchActiveTrip(t.trip_id)"
+                  >
+                    <HudIcon name="waypoint" :size="13" />
+                    <span>{{ t.origin_name }} → {{ t.destination_name }}</span>
+                    <small class="chip-day">D{{ t.current_day }}</small>
+                  </button>
+                </div>
+
+                <!-- 内联新建旅程表单 -->
+                <div v-if="showCreateTripForm" class="sub-panel">
+                  <div class="form-grid two">
+                    <label class="form-field">
+                      <span>新旅程名称</span>
+                      <input v-model.trim="newTripForm.trip_title" type="text" placeholder="如：五一青甘大环线" />
+                    </label>
+                    <label class="form-field">
+                      <span>座驾车型</span>
+                      <input v-model.trim="newTripForm.vehicle_name" type="text" placeholder="如：坦克300 / Model Y" />
+                    </label>
+                    <label class="form-field">
+                      <span>起点城市</span>
+                      <input v-model.trim="newTripForm.origin_name" type="text" placeholder="如：西宁" />
+                    </label>
+                    <label class="form-field">
+                      <span>终点城市</span>
+                      <input v-model.trim="newTripForm.destination_name" type="text" placeholder="如：敦煌" />
+                    </label>
+                  </div>
+                  <div class="sub-panel-foot">
+                    <button type="button" class="btn-primary" @click="submitCreateTrip">
+                      <HudIcon name="check" :size="14" />
+                      <span>创建并切换至该旅程</span>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- 经典自驾路线模板 -->
+                <div v-if="routeTemplates.length > 0" class="template-strip">
+                  <span class="strip-label">快捷路线模板</span>
+                  <div class="chip-list">
+                    <button
+                      v-for="rt in routeTemplates"
+                      :key="rt.id"
+                      type="button"
+                      class="ghost-chip"
+                      @click="applyRouteTemplate(rt.id)"
+                    >
+                      {{ rt.label.split(' (')[0] }}
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <!-- 分组 B: 当前路线参数 -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>当前路线信息</h3>
+                    <p>决定领航仪表显示的起终点、天数与里程基准</p>
+                  </div>
+                </div>
+
+                <div class="form-grid two">
+                  <label class="form-field">
+                    <span>旅程标题</span>
+                    <input v-model.trim="tripForm.trip_title" type="text" />
+                  </label>
+                  <label class="form-field">
+                    <span>座驾车型 / 昵称</span>
+                    <input v-model.trim="tripForm.vehicle_name" type="text" placeholder="如：捷途旅行者 / 理想L7" />
+                  </label>
+                  <label class="form-field">
+                    <span>出发起点</span>
+                    <input v-model.trim="tripForm.origin_name" type="text" />
+                  </label>
+                  <label class="form-field">
+                    <span>目标终点</span>
+                    <input v-model.trim="tripForm.destination_name" type="text" />
+                  </label>
+                  <label class="form-field">
+                    <span>出发日期</span>
+                    <input v-model.trim="tripForm.started_date" type="date" />
+                  </label>
+                  <label class="form-field">
+                    <span>当前行程天数 (Day)</span>
+                    <input v-model.number="tripForm.current_day" type="number" min="1" max="60" />
+                  </label>
+                  <label class="form-field full">
+                    <span>路线概览（注入副驾全局记忆背景）</span>
+                    <input v-model.trim="tripForm.route_summary" type="text" />
+                  </label>
+                </div>
+              </section>
+
+              <!-- 分组 C: 沿途离线补给预缓存 -->
+              <section class="cfg-card row-card">
+                <div class="row-card-info">
+                  <h3>沿途 30km 离线补给包预缓存</h3>
+                  <p>
+                    出发前有网时一键拉取沿线加油站、快充桩、医院与气象底座，进入 L3 无人区断网可查
+                    <strong v-if="corridorPoiStats.total_pois > 0" class="inline-highlight">
+                      （当前已缓存 {{ corridorPoiStats.total_pois }} 处站点）
+                    </strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  class="btn-accent"
+                  :disabled="prefetchingCorridor"
+                  @click="prefetchRouteCorridorPack"
+                >
+                  <HudIcon name="download" :size="15" />
+                  <span>{{ prefetchingCorridor ? '正在抓取…' : '预缓存补给包' }}</span>
+                </button>
+              </section>
+            </template>
+
+            <!-- ==================== 分页 2: 偏好与攻略 ==================== -->
+            <template v-else-if="activeSection === 'persona'">
+              <!-- 分组 A: 行车陪伴行为开关 -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>行车交互偏好</h3>
+                    <p>调节副驾主动开口频率与智能感知辅助能力</p>
+                  </div>
+                </div>
+
+                <div class="setting-row">
+                  <div class="sr-text">
+                    <span class="sr-title">副驾主动搭话频率</span>
+                    <span class="sr-desc">控制非问答时段的主动路况提醒与看景闲聊密度</span>
+                  </div>
+                  <div class="segmented-bar">
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      :class="{ active: tripForm.proactivity_level === 'quiet_guard' }"
+                      @click="tripForm.proactivity_level = 'quiet_guard'"
+                    >
+                      安静领航
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      :class="{ active: tripForm.proactivity_level === 'standard_buddy' }"
+                      @click="tripForm.proactivity_level = 'standard_buddy'"
+                    >
+                      标准旅伴
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      :class="{ active: tripForm.proactivity_level === 'lively_bestie' }"
+                      @click="tripForm.proactivity_level = 'lively_bestie'"
+                    >
+                      热闹死党
+                    </button>
+                  </div>
+                </div>
+
+                <div class="divider-line"></div>
+
+                <div class="setting-row">
+                  <div class="sr-text">
+                    <span class="sr-title">后台视觉观察哨 (Vision Scout)</span>
+                    <span class="sr-desc">结合车速识别跟慢车共情、超车双帧夸赞、急刹关怀与沿途看景找话题</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="ui-switch"
+                    :class="{ on: tripForm.enable_vision_scout }"
+                    role="switch"
+                    :aria-checked="tripForm.enable_vision_scout"
+                    @click="tripForm.enable_vision_scout = !tripForm.enable_vision_scout"
+                  >
+                    <span class="ui-switch-knob"></span>
+                  </button>
+                </div>
+
+                <div class="divider-line"></div>
+
+                <div class="setting-row">
+                  <div class="sr-text">
+                    <span class="sr-title">跨天自动推进与编年史结算</span>
+                    <span class="sr-desc">每日首次通电按日历自动归纳昨日《Day N 编年史》并切入新一天</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="ui-switch"
+                    :class="{ on: tripForm.auto_day_rollover }"
+                    role="switch"
+                    :aria-checked="tripForm.auto_day_rollover"
+                    @click="tripForm.auto_day_rollover = !tripForm.auto_day_rollover"
+                  >
+                    <span class="ui-switch-knob"></span>
+                  </button>
+                </div>
+              </section>
+
+              <!-- 分组 B: 自定义人设与外部攻略库 -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>专属人设与外部攻略知识库</h3>
+                    <p>导入本地 .md / .txt 路书攻略后，副驾将按当前所处路段自动切片检索解答</p>
+                  </div>
+                  <span v-if="tripForm.custom_guide_doc.length > 0" class="pill-tag emerald tabular-nums">
+                    已载入 {{ tripForm.custom_guide_doc.length }} 字
+                  </span>
+                </div>
+
+                <div class="form-grid one">
+                  <div class="form-field">
+                    <div class="field-head-row">
+                      <span>自定义人设附加提示（如对车主的称呼、聊天口味偏好）</span>
+                      <label class="btn-ghost-sm">
+                        <HudIcon name="book" :size="12" />
+                        <span>导入文本</span>
+                        <input
+                          type="file"
+                          accept=".md,.txt"
+                          hidden
+                          @change="(e) => handleTextFileImport(e, 'custom_persona_prompt')"
+                        />
+                      </label>
+                    </div>
+                    <textarea
+                      v-model="tripForm.custom_persona_prompt"
+                      rows="2"
+                      placeholder="可选：例如“请称呼车主为老周，多聊地理历史典故与当地特色美食…”"
+                    ></textarea>
+                  </div>
+
+                  <div class="form-field">
+                    <div class="field-head-row">
+                      <span>外部路线攻略 / 避坑路书全文（支持数万字 Markdown）</span>
+                      <div class="inline-actions">
+                        <button
+                          v-if="tripForm.custom_guide_doc"
+                          type="button"
+                          class="text-danger-btn"
+                          @click="tripForm.custom_guide_doc = ''"
+                        >
+                          清空
+                        </button>
+                        <label class="btn-ghost-sm">
+                          <HudIcon name="book" :size="12" />
+                          <span>导入攻略 (.md/.txt)</span>
+                          <input
+                            type="file"
+                            accept=".md,.txt"
+                            hidden
+                            @change="(e) => handleTextFileImport(e, 'custom_guide_doc')"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                    <textarea
+                      v-model="tripForm.custom_guide_doc"
+                      rows="6"
+                      placeholder="粘贴或导入自驾攻略全文（每日住宿推荐、观景机位、海拔注意事项），系统将自动建立本地离线切片索引…"
+                    ></textarea>
+                  </div>
+                </div>
+              </section>
+            </template>
+
+            <!-- ==================== 分页 2.5: 语音识别热词与发音词库 ==================== -->
+            <template v-else-if="activeSection === 'vocab'">
+              <!-- 分组 A: 语音识别专属热词（只填正确词，自动按拼音/平翘舌/前后鼻音纠偏） -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>语音识别专属热词（SenseVoice 同音自动纠偏）</h3>
+                    <p>
+                      直接添加容易被识别错的地名、人名、车名或英文专有词，系统会自动按拼音与平翘舌/前后鼻音纠正同音错字（无需重启，添加即刻生效）
+                    </p>
+                  </div>
+                  <span class="pill-tag cyan tabular-nums">
+                    已生效 {{ asrVocab.hotwords.length + asrVocab.route_hotword_count }} 词
+                  </span>
+                </div>
+
+                <div class="vocab-input-bar">
+                  <input
+                    v-model="newHotwordsInput"
+                    type="text"
+                    class="vocab-flex-input"
+                    placeholder="输入正确单词（支持逗号批量添加，如：南迦巴瓦，鲁朗石锅鸡，捷途旅行者，CarPlay）"
+                    @keydown.enter="submitAddHotwords"
+                  />
+                  <button type="button" class="btn-primary" @click="submitAddHotwords">
+                    <HudIcon name="plus" :size="14" />
+                    <span>添加热词</span>
+                  </button>
+                </div>
+
+                <div v-if="asrVocab.hotwords.length > 0" class="chip-list">
+                  <span v-for="hw in asrVocab.hotwords" :key="hw" class="vocab-tag">
+                    <span>{{ hw }}</span>
+                    <button type="button" class="tag-del" title="移除该热词" @click="removeHotword(hw)">
+                      <HudIcon name="close" :size="11" />
+                    </button>
+                  </span>
+                </div>
+
+                <div class="divider-line"></div>
+
+                <div class="setting-row">
+                  <div class="sr-text">
+                    <span class="sr-title">自动将当前路线沿途地标与车型纳入识别热词</span>
+                    <span class="sr-desc">
+                      <template v-if="asrVocab.auto_route_hotwords && asrVocab.route_hotwords_sample.length > 0">
+                        已自动激活 {{ asrVocab.route_hotword_count }} 个路线词：{{ asrVocab.route_hotwords_sample.slice(0, 8).join('、') }}…
+                      </template>
+                      <template v-else>
+                        开启后，切换路线或口头改道时自动识别沿线垭口与市县名称
+                      </template>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    class="ui-switch"
+                    :class="{ on: asrVocab.auto_route_hotwords }"
+                    @click="toggleAutoRouteHotwords"
+                  >
+                    <span class="ui-switch-knob"></span>
+                  </button>
+                </div>
+              </section>
+
+              <!-- 分组 B: 定向错词替换（针对不同音或中英混读的固定错词） -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>定向错词替换（错词 → 正确词）</h3>
+                    <p>针对读音不完全相同或中英音译的顽固识别错误（例如把「小豆」听成「小度」、把「MOSS」听成「莫斯」）</p>
+                  </div>
+                </div>
+
+                <div class="pair-input-bar">
+                  <input
+                    v-model.trim="newWrongWord"
+                    type="text"
+                    placeholder="常被识别错的字词（如：小度 / 莫斯）"
+                    @keydown.enter="submitAddReplacement"
+                  />
+                  <span class="pair-arrow">→</span>
+                  <input
+                    v-model.trim="newRightWord"
+                    type="text"
+                    placeholder="期望替换成的正确词（如：小豆 / MOSS）"
+                    @keydown.enter="submitAddReplacement"
+                  />
+                  <button type="button" class="btn-accent" @click="submitAddReplacement">
+                    <HudIcon name="plus" :size="14" />
+                    <span>添加替换</span>
+                  </button>
+                </div>
+
+                <div v-if="Object.keys(asrVocab.replacements).length > 0" class="chip-list">
+                  <span
+                    v-for="(rightVal, wrongKey) in asrVocab.replacements"
+                    :key="wrongKey"
+                    class="vocab-tag pair"
+                  >
+                    <span class="wrong-txt">{{ wrongKey }}</span>
+                    <span class="pair-arrow-sm">→</span>
+                    <strong>{{ rightVal }}</strong>
+                    <button
+                      type="button"
+                      class="tag-del"
+                      title="删除该替换规则"
+                      @click="removeReplacement(String(wrongKey))"
+                    >
+                      <HudIcon name="close" :size="11" />
+                    </button>
+                  </span>
+                </div>
+              </section>
+
+              <!-- 分组 C: 实时识别纠偏试测 -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>纠偏效果实时试测</h3>
+                    <p>输入一句平时容易被识别错的话，立即检验当前词库的纠偏输出</p>
+                  </div>
+                </div>
+
+                <div class="vocab-input-bar">
+                  <input
+                    v-model="testSampleInput"
+                    type="text"
+                    class="vocab-flex-input"
+                    placeholder="输入含错别字的测试句子…"
+                    @keydown.enter="runAsrVocabTest"
+                  />
+                  <button type="button" class="btn-secondary" @click="runAsrVocabTest">
+                    <HudIcon name="zap" :size="14" />
+                    <span>测试纠偏</span>
+                  </button>
+                </div>
+
+                <div v-if="testSampleOutput" class="slot-test-result ok">
+                  纠偏输出：<strong>{{ testSampleOutput }}</strong>
+                </div>
+              </section>
+
+              <!-- 分组 D: 副驾语音合成多音字读音修正 (TTS) -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>副驾播报多音字注音（仅改读音，不改屏幕字幕）</h3>
+                    <p>已内置 {{ ttsLexicon.builtin_count }} 条地名与控车多音字（如 川藏→川葬、折多山→哲多山、刹车→沙车），可在此补充</p>
+                  </div>
+                </div>
+
+                <div class="pair-input-bar">
+                  <input
+                    v-model.trim="newTtsWord"
+                    type="text"
+                    placeholder="屏幕显示原词（如：六安）"
+                    @keydown.enter="submitTtsPron(false)"
+                  />
+                  <span class="pair-arrow">读作</span>
+                  <input
+                    v-model.trim="newTtsPron"
+                    type="text"
+                    placeholder="同音注音词（如：陆安）"
+                    @keydown.enter="submitTtsPron(false)"
+                  />
+                  <button type="button" class="btn-secondary" @click="submitTtsPron(true)">
+                    <HudIcon name="volume" :size="14" />
+                    <span>保存并试听</span>
+                  </button>
+                </div>
+
+                <div v-if="Object.keys(ttsLexicon.custom_entries).length > 0" class="chip-list">
+                  <span
+                    v-for="(pronVal, origWord) in ttsLexicon.custom_entries"
+                    :key="origWord"
+                    class="vocab-tag"
+                  >
+                    <strong>{{ origWord }}</strong>
+                    <span class="pair-arrow-sm">读作</span>
+                    <span>{{ pronVal }}</span>
+                    <button
+                      type="button"
+                      class="tag-del"
+                      title="删除自定义读音"
+                      @click="removeTtsPron(String(origWord))"
+                    >
+                      <HudIcon name="close" :size="11" />
+                    </button>
+                  </span>
+                </div>
+              </section>
+            </template>
+
+            <!-- ==================== 分页 3: 黑匣子存储与发车初始化 ==================== -->
+            <template v-else-if="activeSection === 'archive'">
+              <!-- 存储指标概览三联卡 -->
+              <div class="stat-tiles tabular-nums">
+                <div class="stat-tile">
+                  <span class="st-label">归档磁盘可用空间</span>
+                  <strong class="st-val">{{ archiveInfo.disk_free_gb }} <small>GB</small></strong>
+                  <span class="st-sub">目录：{{ archiveInfo.effective_archive_dir }}</span>
+                </div>
+                <div class="stat-tile">
+                  <span class="st-label">高密 GPS 轨迹点</span>
+                  <strong class="st-val cyan">{{ archiveInfo.today_gps_points }}</strong>
+                  <span class="st-sub">累计 {{ archiveInfo.total_gps_points }} 点（弯道 1s 加密）</span>
+                </div>
+                <div class="stat-tile">
+                  <span class="st-label">静默延时摄影底片</span>
+                  <strong class="st-val amber">{{ archiveInfo.today_timelapse_count }}</strong>
+                  <span class="st-sub">累计 {{ archiveInfo.total_timelapse_count }} 张（0 Token 消耗）</span>
+                </div>
+              </div>
+
+              <!-- 采集参数设置 -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>轨迹与延时采集策略</h3>
+                    <p>停车满 3 分钟自动休眠防冗余，驶入禁拍检查站围栏自动静默停拍</p>
+                  </div>
+                </div>
+
+                <div class="form-grid two">
+                  <label class="form-field">
+                    <span>自定义大硬盘归档目录（留空默认 data/trips）</span>
+                    <input v-model.trim="tripForm.archive_dir" type="text" placeholder="如 D:\RoadTripArchive" />
+                  </label>
+                  <label class="form-field">
+                    <span>低空间循环保护阈值 (GB)</span>
+                    <input
+                      v-model.number="tripForm.timelapse_min_free_gb"
+                      type="number"
+                      min="0.5"
+                      max="30"
+                      step="0.5"
+                    />
+                  </label>
+                  <label class="form-field">
+                    <span>巡航 GPS 记录密度</span>
+                    <select v-model.number="tripForm.gps_dense_interval_sec">
+                      <option :value="1.5">极高密 1.5 秒/点（弯道 1s）</option>
+                      <option :value="2.5">高密 2.5 秒/点（推荐 · 弯道 1s）</option>
+                      <option :value="5.0">标准 5.0 秒/点（弯道 1s）</option>
+                      <option :value="10.0">省空间 10 秒/点</option>
+                    </select>
+                  </label>
+                  <label class="form-field">
+                    <span>后台静默延时拍照间隔</span>
+                    <select v-model.number="tripForm.timelapse_interval_sec">
+                      <option :value="0">关闭延时抓拍</option>
+                      <option :value="10">每 10 秒存一张 1080p</option>
+                      <option :value="20">每 20 秒存一张（推荐）</option>
+                      <option :value="30">每 30 秒存一张</option>
+                      <option :value="60">每 60 秒存一张</option>
+                    </select>
+                  </label>
+                  <label class="form-field full">
+                    <span>延时抓拍镜头机位</span>
+                    <select v-model="tripForm.timelapse_camera_mode">
+                      <option value="front">仅正前挡主镜头 (front)</option>
+                      <option value="cycle_all">多机位自动轮巡（正前挡 + 左右侧窗）</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div class="divider-line"></div>
+
+                <div class="setting-row">
+                  <div class="sr-text">
+                    <span class="sr-title">自动过滤夜间无路灯 / 长暗隧道全黑废片</span>
+                    <span class="sr-desc">节省硬盘空间，避免合成延时 MP4 视频时出现黑屏闪烁</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="ui-switch"
+                    :class="{ on: tripForm.timelapse_skip_dark }"
+                    role="switch"
+                    :aria-checked="tripForm.timelapse_skip_dark"
+                    @click="tripForm.timelapse_skip_dark = !tripForm.timelapse_skip_dark"
+                  >
+                    <span class="ui-switch-knob"></span>
+                  </button>
+                </div>
+              </section>
+
+              <!-- 正式发车初始化清理区 -->
+              <section class="cfg-card danger-card">
+                <div class="row-card-info">
+                  <h3>正式发车初始化（清空测试数据）</h3>
+                  <p>清空当前旅程下的测试对话、手账、时间轴与仿真轨迹并重置为 Day 1；已录声纹与模型密钥 100% 保留</p>
+                </div>
+
+                <button
+                  v-if="!confirmResetStep"
+                  type="button"
+                  class="btn-warn"
+                  @click="confirmResetStep = true"
+                >
+                  <HudIcon name="trash" :size="14" />
+                  <span>清空测试数据</span>
+                </button>
+                <div v-else class="confirm-pill-group">
+                  <button
+                    type="button"
+                    class="btn-danger"
+                    :disabled="resettingTrip"
+                    @click="executeDepartureReset"
+                  >
+                    {{ resettingTrip ? '正在重置…' : '确认重置为 Day 1' }}
+                  </button>
+                  <button type="button" class="btn-secondary" @click="confirmResetStep = false">
+                    取消
+                  </button>
+                </div>
+              </section>
+            </template>
+
+            <!-- ==================== 分页 4: 5 任务大模型路由 ==================== -->
+            <template v-else-if="activeSection === 'models'">
+              <!-- 顶部三套一键省钱方案卡 -->
+              <div class="preset-cards">
+                <button
+                  type="button"
+                  class="preset-card"
+                  :class="{ active: activeMacroPreset === 'unified_single' }"
+                  @click="applyMacroPreset('unified_single')"
+                >
+                  <div class="pc-top">
+                    <HudIcon name="sparkles" :size="15" />
+                    <strong>单全模态全包</strong>
+                  </div>
+                  <span>仅填 1 套多模态主模型，慢脑与观察哨走本地免费</span>
+                </button>
+
+                <button
+                  type="button"
+                  class="preset-card"
+                  :class="{ active: activeMacroPreset === 'cost_split' }"
+                  @click="applyMacroPreset('cost_split')"
+                >
+                  <div class="pc-top">
+                    <HudIcon name="wallet" :size="15" />
+                    <strong>分任务混搭省钱</strong>
+                  </div>
+                  <span>高频聊天用低价文本模型，仅拍照时按需调视觉模型</span>
+                </button>
+
+                <button
+                  type="button"
+                  class="preset-card"
+                  :class="{ active: activeMacroPreset === 'pure_local' }"
+                  @click="applyMacroPreset('pure_local')"
+                >
+                  <div class="pc-top">
+                    <HudIcon name="shield" :size="15" />
+                    <strong>纯本地零费用</strong>
+                  </div>
+                  <span>全部 5 项任务均走本机 Ollama，零云端账单</span>
+                </button>
+              </div>
+
+              <!-- 槽位 1: 高频对话主脑 -->
+              <section class="cfg-card slot-box">
+                <div class="slot-bar">
+                  <div class="slot-meta">
+                    <span class="slot-index">01</span>
+                    <div>
+                      <div class="slot-heading">
+                        <strong>日常对话与工具调用</strong>
+                        <span class="pill-tag cyan">高频主力</span>
+                      </div>
+                      <p>负责语音问答、动态改路线、条件提醒与时间轴回溯</p>
+                    </div>
+                  </div>
+
+                  <div class="slot-controls">
+                    <div class="segmented-bar compact">
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.chat.mode === 'cloud' }"
+                        @click="form.chat.mode = 'cloud'"
+                      >
+                        云端接口
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.chat.mode === 'local_only' }"
+                        @click="form.chat.mode = 'local_only'"
+                      >
+                        本地免费
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn-test"
+                      :disabled="slotTests.chat.testing"
+                      @click="testSlot('chat')"
+                    >
+                      <HudIcon name="zap" :size="13" />
+                      <span>测速</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  v-if="slotTests.chat.text"
+                  class="slot-test-result"
+                  :class="{ ok: slotTests.chat.ok, fail: slotTests.chat.ok === false }"
+                >
+                  {{ stripEmoji(slotTests.chat.text) }}
+                </div>
+
+                <template v-if="form.chat.mode === 'cloud'">
+                  <div v-if="templates.length > 0" class="template-strip">
+                    <span class="strip-label">快捷填充厂商</span>
+                    <div class="chip-list">
+                      <button
+                        v-for="tpl in templates"
+                        :key="tpl.id"
+                        type="button"
+                        class="ghost-chip"
+                        :title="tpl.hint"
+                        @click="applyTemplateToSlot('chat', tpl)"
+                      >
+                        {{ tpl.label }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="form-grid two">
+                    <label class="form-field">
+                      <span>接口地址 (Base URL)</span>
+                      <input v-model.trim="form.chat.base_url" type="text" placeholder="https://.../v1" />
+                    </label>
+                    <label class="form-field">
+                      <span>模型名称 (Model ID)</span>
+                      <input v-model.trim="form.chat.model" type="text" placeholder="如 qwen-plus / deepseek-chat" />
+                    </label>
+                    <div class="form-field full">
+                      <div class="field-head-row">
+                        <span>API Key</span>
+                        <button
+                          v-if="form.chat.has_api_key"
+                          type="button"
+                          class="text-danger-btn"
+                          @click="markClearKey('chat')"
+                        >
+                          清空已存密钥
+                        </button>
+                      </div>
+                      <input
+                        v-model.trim="form.chat.api_key"
+                        type="password"
+                        autocomplete="off"
+                        :placeholder="keyPlaceholder('chat')"
+                        @input="form.chat.clear_api_key = false"
+                      />
+                    </div>
+                  </div>
+
+                  <div class="setting-row compact-top">
+                    <div class="sr-text">
+                      <span class="sr-title">该模型原生支持图片理解</span>
+                      <span class="sr-desc">开启后，「拍照看景」可直接复用本模型，无需单独配置第二个密钥</span>
+                    </div>
+                    <button
+                      type="button"
+                      class="ui-switch"
+                      :class="{ on: form.chat.supports_vision }"
+                      @click="form.chat.supports_vision = !form.chat.supports_vision"
+                    >
+                      <span class="ui-switch-knob"></span>
+                    </button>
+                  </div>
+                </template>
+              </section>
+
+              <!-- 槽位 2: 车窗主动拍照看图 -->
+              <section class="cfg-card slot-box">
+                <div class="slot-bar">
+                  <div class="slot-meta">
+                    <span class="slot-index">02</span>
+                    <div>
+                      <div class="slot-heading">
+                        <strong>车窗拍照识景与路况</strong>
+                        <span class="pill-tag">按需触发</span>
+                      </div>
+                      <p>仅在点击「拍窗外」或口头要求看图时调用；L2 弱网自动转交本地</p>
+                    </div>
+                  </div>
+
+                  <div class="slot-controls">
+                    <div class="segmented-bar compact">
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.vision.mode === 'inherit_chat' }"
+                        @click="form.vision.mode = 'inherit_chat'"
+                      >
+                        复用主模型
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.vision.mode === 'custom' }"
+                        @click="form.vision.mode = 'custom'"
+                      >
+                        独立指定
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.vision.mode === 'local_only' }"
+                        @click="form.vision.mode = 'local_only'"
+                      >
+                        本地免费
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn-test"
+                      :disabled="slotTests.vision.testing"
+                      @click="testSlot('vision')"
+                    >
+                      <HudIcon name="zap" :size="13" />
+                      <span>测速</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  v-if="slotTests.vision.text"
+                  class="slot-test-result"
+                  :class="{ ok: slotTests.vision.ok, fail: slotTests.vision.ok === false }"
+                >
+                  {{ stripEmoji(slotTests.vision.text) }}
+                </div>
+
+                <template v-if="form.vision.mode === 'custom'">
+                  <div class="template-strip">
+                    <span class="strip-label">视觉厂商模板</span>
+                    <div class="chip-list">
+                      <button
+                        v-for="tpl in templates.filter((t) => t.id !== 'deepseek')"
+                        :key="tpl.id"
+                        type="button"
+                        class="ghost-chip"
+                        @click="applyTemplateToSlot('vision', tpl)"
+                      >
+                        {{ tpl.label }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="form-grid two">
+                    <label class="form-field">
+                      <span>视觉接口地址 (Base URL)</span>
+                      <input v-model.trim="form.vision.base_url" type="text" placeholder="https://.../v1" />
+                    </label>
+                    <label class="form-field">
+                      <span>视觉模型名称</span>
+                      <input v-model.trim="form.vision.model" type="text" placeholder="如 qwen-vl-max / glm-4v-flash" />
+                    </label>
+                    <div class="form-field full">
+                      <div class="field-head-row">
+                        <span>API Key（同平台可留空共用）</span>
+                        <button
+                          v-if="form.vision.has_api_key"
+                          type="button"
+                          class="text-danger-btn"
+                          @click="markClearKey('vision')"
+                        >
+                          清空独立密钥
+                        </button>
+                      </div>
+                      <input
+                        v-model.trim="form.vision.api_key"
+                        type="password"
+                        autocomplete="off"
+                        :placeholder="keyPlaceholder('vision', true)"
+                        @input="form.vision.clear_api_key = false"
+                      />
+                    </div>
+                  </div>
+                </template>
+              </section>
+
+              <!-- 槽位 3: 慢脑后台提炼 -->
+              <section class="cfg-card slot-box">
+                <div class="slot-bar">
+                  <div class="slot-meta">
+                    <span class="slot-index">03</span>
+                    <div>
+                      <div class="slot-heading">
+                        <strong>后台慢脑与每日编年史</strong>
+                        <span class="pill-tag emerald">推荐本地</span>
+                      </div>
+                      <p>空闲时静默归纳共同记忆与每日总结，对延迟不敏感</p>
+                    </div>
+                  </div>
+
+                  <div class="slot-controls">
+                    <div class="segmented-bar compact">
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.background.mode === 'local_only' }"
+                        @click="form.background.mode = 'local_only'"
+                      >
+                        本地免费
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.background.mode === 'inherit_chat' }"
+                        @click="form.background.mode = 'inherit_chat'"
+                      >
+                        复用主模型
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.background.mode === 'custom' }"
+                        @click="form.background.mode = 'custom'"
+                      >
+                        独立小模型
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn-test"
+                      :disabled="slotTests.background.testing"
+                      @click="testSlot('background')"
+                    >
+                      <HudIcon name="zap" :size="13" />
+                      <span>测速</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  v-if="slotTests.background.text"
+                  class="slot-test-result"
+                  :class="{ ok: slotTests.background.ok, fail: slotTests.background.ok === false }"
+                >
+                  {{ stripEmoji(slotTests.background.text) }}
+                </div>
+
+                <template v-if="form.background.mode === 'custom'">
+                  <div class="template-strip">
+                    <span class="strip-label">轻量厂商模板</span>
+                    <div class="chip-list">
+                      <button
+                        v-for="tpl in templates"
+                        :key="tpl.id"
+                        type="button"
+                        class="ghost-chip"
+                        @click="applyTemplateToSlot('background', tpl)"
+                      >
+                        {{ tpl.label }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="form-grid two">
+                    <label class="form-field">
+                      <span>后台接口地址 (Base URL)</span>
+                      <input v-model.trim="form.background.base_url" type="text" placeholder="https://.../v1" />
+                    </label>
+                    <label class="form-field">
+                      <span>轻量模型名称</span>
+                      <input v-model.trim="form.background.model" type="text" placeholder="如 glm-4-flash / qwen-turbo" />
+                    </label>
+                    <div class="form-field full">
+                      <div class="field-head-row">
+                        <span>API Key</span>
+                        <button
+                          v-if="form.background.has_api_key"
+                          type="button"
+                          class="text-danger-btn"
+                          @click="markClearKey('background')"
+                        >
+                          清空独立密钥
+                        </button>
+                      </div>
+                      <input
+                        v-model.trim="form.background.api_key"
+                        type="password"
+                        autocomplete="off"
+                        :placeholder="keyPlaceholder('background', true)"
+                        @input="form.background.clear_api_key = false"
+                      />
+                    </div>
+                  </div>
+                </template>
+              </section>
+
+              <!-- 槽位 4: 视觉观察哨 -->
+              <section class="cfg-card slot-box">
+                <div class="slot-bar">
+                  <div class="slot-meta">
+                    <span class="slot-index">04</span>
+                    <div>
+                      <div class="slot-heading">
+                        <strong>后台视觉观察哨 (Vision Scout)</strong>
+                        <span class="pill-tag emerald">推荐本地</span>
+                      </div>
+                      <p>跟慢车、超车完成双帧对比与沿途定时看景研判</p>
+                    </div>
+                  </div>
+
+                  <div class="slot-controls">
+                    <div class="segmented-bar compact">
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.scout.mode === 'local_only' }"
+                        @click="form.scout.mode = 'local_only'"
+                      >
+                        本机多模态
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.scout.mode === 'inherit_chat' }"
+                        @click="form.scout.mode = 'inherit_chat'"
+                      >
+                        复用主模型
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: form.scout.mode === 'custom' }"
+                        @click="form.scout.mode = 'custom'"
+                      >
+                        独立指定
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn-test"
+                      :disabled="slotTests.scout.testing"
+                      @click="testSlot('scout')"
+                    >
+                      <HudIcon name="zap" :size="13" />
+                      <span>测速</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  v-if="slotTests.scout.text"
+                  class="slot-test-result"
+                  :class="{ ok: slotTests.scout.ok, fail: slotTests.scout.ok === false }"
+                >
+                  {{ stripEmoji(slotTests.scout.text) }}
+                </div>
+
+                <template v-if="form.scout.mode === 'local_only'">
+                  <div class="inline-local-row">
+                    <span class="strip-label">观察哨本地模型</span>
+                    <div v-if="installedLocalModels.length > 0" class="chip-list">
+                      <button
+                        v-for="mName in installedLocalModels"
+                        :key="mName"
+                        type="button"
+                        class="ghost-chip"
+                        :class="{ active: form.scout.model === mName }"
+                        @click="form.scout.model = mName"
+                      >
+                        {{ mName }}
+                      </button>
+                    </div>
+                    <input
+                      v-model.trim="form.scout.model"
+                      class="compact-input"
+                      type="text"
+                      placeholder="qwen3.5:9b"
+                    />
+                  </div>
+                </template>
+
+                <template v-else-if="form.scout.mode === 'custom'">
+                  <div class="template-strip">
+                    <span class="strip-label">视觉厂商模板</span>
+                    <div class="chip-list">
+                      <button
+                        v-for="tpl in templates.filter((t) => t.id !== 'deepseek')"
+                        :key="tpl.id"
+                        type="button"
+                        class="ghost-chip"
+                        @click="applyTemplateToSlot('scout', tpl)"
+                      >
+                        {{ tpl.label }}
+                      </button>
+                    </div>
+                  </div>
+                  <div class="form-grid two">
+                    <label class="form-field">
+                      <span>观察哨接口地址 (Base URL)</span>
+                      <input v-model.trim="form.scout.base_url" type="text" placeholder="https://.../v1" />
+                    </label>
+                    <label class="form-field">
+                      <span>视觉 Flash 模型名</span>
+                      <input v-model.trim="form.scout.model" type="text" placeholder="如 glm-4v-flash" />
+                    </label>
+                    <div class="form-field full">
+                      <div class="field-head-row">
+                        <span>API Key</span>
+                        <button
+                          v-if="form.scout.has_api_key"
+                          type="button"
+                          class="text-danger-btn"
+                          @click="markClearKey('scout')"
+                        >
+                          清空独立密钥
+                        </button>
+                      </div>
+                      <input
+                        v-model.trim="form.scout.api_key"
+                        type="password"
+                        autocomplete="off"
+                        :placeholder="keyPlaceholder('scout', true)"
+                        @input="form.scout.clear_api_key = false"
+                      />
+                    </div>
+                  </div>
+                </template>
+              </section>
+
+              <!-- 槽位 5: L3 离线保底引擎 -->
+              <section class="cfg-card slot-box">
+                <div class="slot-bar">
+                  <div class="slot-meta">
+                    <span class="slot-index">05</span>
+                    <div>
+                      <div class="slot-heading">
+                        <strong>L3 无人区断网与超时熔断底座</strong>
+                        <span class="pill-tag cyan">100% 离线</span>
+                      </div>
+                      <p>隧道无信号或云端首包超时自动无缝接管（Ollama / LM Studio）</p>
+                    </div>
+                  </div>
+
+                  <div class="slot-controls">
+                    <button
+                      type="button"
+                      class="btn-test"
+                      :disabled="slotTests.offline.testing"
+                      @click="testSlot('offline')"
+                    >
+                      <HudIcon name="zap" :size="13" />
+                      <span>测速</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  v-if="slotTests.offline.text"
+                  class="slot-test-result"
+                  :class="{ ok: slotTests.offline.ok, fail: slotTests.offline.ok === false }"
+                >
+                  {{ stripEmoji(slotTests.offline.text) }}
+                </div>
+
+                <div v-if="installedLocalModels.length > 0" class="template-strip">
+                  <span class="strip-label">已安装本地模型</span>
+                  <div class="chip-list">
+                    <button
+                      v-for="mName in installedLocalModels"
+                      :key="mName"
+                      type="button"
+                      class="ghost-chip"
+                      :class="{ active: form.offline.model === mName }"
+                      @click="form.offline.model = mName"
+                    >
+                      {{ mName }}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="form-grid three">
+                  <label class="form-field">
+                    <span>本地推理地址 (Ollama /v1)</span>
+                    <input v-model.trim="form.offline.base_url" type="text" placeholder="http://127.0.0.1:11434/v1" />
+                  </label>
+                  <label class="form-field">
+                    <span>默认本地多模态模型</span>
+                    <input v-model.trim="form.offline.model" type="text" placeholder="qwen3.5:9b 或 qwen3.5:4b" />
+                  </label>
+                  <label class="form-field">
+                    <span>云端首包熔断阈值 (秒)</span>
+                    <input
+                      v-model.number="form.offline.first_token_timeout_sec"
+                      type="number"
+                      step="0.2"
+                      min="0.8"
+                      max="15"
+                    />
+                  </label>
+                </div>
+              </section>
+            </template>
+
+            <!-- ==================== 分页 5: 系统发车自检 ==================== -->
+            <template v-else-if="activeSection === 'preflight'">
+              <template v-if="report">
+                <div class="pf-grid">
+                  <div
+                    v-for="item in report.items"
+                    :key="item.id"
+                    class="pf-item-card"
+                    :class="item.status"
+                  >
+                    <div class="pf-item-head">
+                      <span class="pf-dot" :class="item.status"></span>
+                      <strong class="pf-name">{{ stripEmoji(item.name) }}</strong>
+                      <span class="pf-status-pill" :class="item.status">{{ stripEmoji(item.badge) }}</span>
+                    </div>
+                    <p class="pf-detail">{{ item.detail }}</p>
+                    <p v-if="item.fix_hint" class="pf-fix">建议：{{ item.fix_hint }}</p>
+                  </div>
+                </div>
+
+                <!-- 外部手机北斗/GPS 直推指南与联调 -->
+                <section class="cfg-card">
+                  <div class="cfg-card-head">
+                    <div>
+                      <h3>手机离线北斗 / GPS 局域网直推</h3>
+                      <p>同连车内热点时，手机可使用开源 GPSLogger / Traccar 锁屏常驻推送真实位置</p>
+                    </div>
+                    <div class="inline-actions">
+                      <button type="button" class="btn-secondary" @click="sendSamplePhoneGps">
+                        <HudIcon name="satellite" :size="13" />
+                        <span>发送测试定位包</span>
+                      </button>
+                      <button
+                        v-if="gpsSource === 'phone_push'"
+                        type="button"
+                        class="btn-secondary"
+                        @click="resumeSimCruise"
+                      >
+                        <span>切回仿真轨迹</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div v-if="testNote" class="slot-test-result ok">{{ testNote }}</div>
+
+                  <div class="url-copy-box">
+                    <code>{{ report.phone_gps_guide.gpslogger_url }}</code>
+                    <button
+                      type="button"
+                      class="btn-secondary"
+                      @click="copyUrl(report.phone_gps_guide.gpslogger_url, 'gpslogger')"
+                    >
+                      <HudIcon :name="copiedKey === 'gpslogger' ? 'check' : 'book'" :size="13" />
+                      <span>{{ copiedKey === 'gpslogger' ? '已复制' : '复制地址' }}</span>
+                    </button>
+                  </div>
+                </section>
+              </template>
+              <div v-else class="empty-state">正在读取系统自检报告…</div>
+            </template>
+          </div>
+        </div>
+      </section>
     </div>
-
-    <!-- ==================== TAB 1: 多任务大模型省钱路由配置 ==================== -->
-    <div v-if="activeTab === 'models'" class="models-body">
-      <div class="macro-bar">
-        <span class="macro-label">省钱方案快捷预设：</span>
-        <button class="macro-chip" @click="applyMacroPreset('unified_single')">
-          ✨ 单全模态模型全包 (一把Key)
-        </button>
-        <button class="macro-chip" @click="applyMacroPreset('cost_split')">
-          💰 分任务混搭省钱 (低价聊天+按需看图)
-        </button>
-        <button class="macro-chip" @click="applyMacroPreset('pure_local')">
-          🆓 100%纯本地零费用
-        </button>
-      </div>
-
-      <div v-if="saveBanner" class="save-banner" :class="{ err: !saveBanner.ok }">
-        {{ saveBanner.msg }}
-      </div>
-
-      <!-- 任务槽 1: 日常高频对话 & 工具调用 -->
-      <div class="slot-card">
-        <div class="slot-head">
-          <div>
-            <div class="slot-title">💬 任务1：日常语音对话 & 座舱工具调用 <span class="freq-tag">高频 ~80%</span></div>
-            <div class="slot-sub">支持任意 OpenAI 兼容平台（百炼千问 / 火山豆包 / 硅基流动 / 智谱 / DeepSeek / Gemini 等）</div>
-          </div>
-          <div class="slot-test-group">
-            <span v-if="slotTests.chat.text" class="test-badge" :class="{ ok: slotTests.chat.ok, fail: slotTests.chat.ok === false }">
-              {{ slotTests.chat.text }}
-            </span>
-            <button class="pf-btn mini" :disabled="slotTests.chat.testing" @click="testSlot('chat')">
-              ⚡ 测速
-            </button>
-          </div>
-        </div>
-
-        <div class="mode-row">
-          <button
-            class="mode-pill"
-            :class="{ active: form.chat.mode === 'cloud' }"
-            @click="form.chat.mode = 'cloud'"
-          >
-            ☁️ 使用云端兼容接口 (断网自动切本地)
-          </button>
-          <button
-            class="mode-pill"
-            :class="{ active: form.chat.mode === 'local_only' }"
-            @click="form.chat.mode = 'local_only'"
-          >
-            🏠 直接走本地离线模型 (0 Token 费用)
-          </button>
-        </div>
-
-        <template v-if="form.chat.mode === 'cloud'">
-          <div class="tpl-row">
-            <span class="tpl-label">一键填厂商地址：</span>
-            <button
-              v-for="tpl in templates"
-              :key="tpl.id"
-              class="tpl-chip"
-              :title="tpl.hint"
-              @click="applyTemplateToSlot('chat', tpl)"
-            >
-              {{ tpl.label }}
-            </button>
-          </div>
-
-          <div class="field-grid">
-            <label class="field-item">
-              <span>接口地址 (Base URL)</span>
-              <input v-model.trim="form.chat.base_url" type="text" placeholder="https://.../v1" />
-            </label>
-            <label class="field-item">
-              <span>模型名称 (Model ID)</span>
-              <input v-model.trim="form.chat.model" type="text" placeholder="如 qwen-plus / doubao-seed-1-6 / deepseek-chat" />
-            </label>
-            <label class="field-item full">
-              <div class="key-label-row">
-                <span>API Key</span>
-                <button v-if="form.chat.has_api_key" type="button" class="clear-key-btn" @click="markClearKey('chat')">
-                  清空已存 Key
-                </button>
-              </div>
-              <input
-                v-model.trim="form.chat.api_key"
-                type="password"
-                autocomplete="off"
-                :placeholder="keyPlaceholder('chat')"
-                @input="form.chat.clear_api_key = false"
-              />
-            </label>
-          </div>
-
-          <div class="toggle-row">
-            <label class="check-label">
-              <input v-model="form.chat.supports_vision" type="checkbox" />
-              <span>👁️ 该模型原生支持图片输入（勾选后下方「车窗看图」可直接复用本模型，无需配第二个模型）</span>
-            </label>
-          </div>
-        </template>
-      </div>
-
-      <!-- 任务槽 2: 车窗实拍识雪山 & 路况多模态 -->
-      <div class="slot-card">
-        <div class="slot-head">
-          <div>
-            <div class="slot-title">🏔️ 任务2：车窗拍照看雪山 & 路况识别 <span class="freq-tag">按需 ~10%</span></div>
-            <div class="slot-sub">仅在语音喊拍照或途经核心观景台时触发；L2 弱网自动暂停上云防卡死</div>
-          </div>
-          <div class="slot-test-group">
-            <span v-if="slotTests.vision.text" class="test-badge" :class="{ ok: slotTests.vision.ok, fail: slotTests.vision.ok === false }">
-              {{ slotTests.vision.text }}
-            </span>
-            <button class="pf-btn mini" :disabled="slotTests.vision.testing" @click="testSlot('vision')">
-              ⚡ 测速
-            </button>
-          </div>
-        </div>
-
-        <div class="mode-row">
-          <button
-            class="mode-pill"
-            :class="{ active: form.vision.mode === 'inherit_chat' }"
-            @click="form.vision.mode = 'inherit_chat'"
-          >
-            🔗 复用任务1主模型 (推荐·单模型通吃)
-          </button>
-          <button
-            class="mode-pill"
-            :class="{ active: form.vision.mode === 'custom' }"
-            @click="form.vision.mode = 'custom'"
-          >
-            🎯 单独指定视觉模型 (主模型纯文本时按需调)
-          </button>
-          <button
-            class="mode-pill"
-            :class="{ active: form.vision.mode === 'local_only' }"
-            @click="form.vision.mode = 'local_only'"
-          >
-            🏠 走本地免费多模态 (0费用)
-          </button>
-        </div>
-
-        <template v-if="form.vision.mode === 'custom'">
-          <div class="tpl-row">
-            <span class="tpl-label">视觉厂商模板：</span>
-            <button
-              v-for="tpl in templates.filter((t) => t.id !== 'deepseek')"
-              :key="tpl.id"
-              class="tpl-chip"
-              @click="applyTemplateToSlot('vision', tpl)"
-            >
-              {{ tpl.label }}
-            </button>
-          </div>
-
-          <div class="field-grid">
-            <label class="field-item">
-              <span>视觉接口地址 (Base URL)</span>
-              <input v-model.trim="form.vision.base_url" type="text" placeholder="https://.../v1" />
-            </label>
-            <label class="field-item">
-              <span>视觉模型名称 (Vision Model)</span>
-              <input v-model.trim="form.vision.model" type="text" placeholder="如 qwen-vl-max / doubao-seed-1-6 / glm-4v-flash" />
-            </label>
-            <label class="field-item full">
-              <div class="key-label-row">
-                <span>API Key（同平台可留空自动共用任务1密钥）</span>
-                <button v-if="form.vision.has_api_key" type="button" class="clear-key-btn" @click="markClearKey('vision')">
-                  清空独立 Key
-                </button>
-              </div>
-              <input
-                v-model.trim="form.vision.api_key"
-                type="password"
-                autocomplete="off"
-                :placeholder="keyPlaceholder('vision', true)"
-                @input="form.vision.clear_api_key = false"
-              />
-            </label>
-          </div>
-        </template>
-      </div>
-
-      <!-- 任务槽 3: 慢脑后台记忆提炼 & 编年史润色 -->
-      <div class="slot-card">
-        <div class="slot-head">
-          <div>
-            <div class="slot-title">🌙 任务3：慢脑后台记忆提炼 & 每日编年史 <span class="freq-tag save-tag">省钱重点</span></div>
-            <div class="slot-sub">空闲时静默提炼共同梗与晚间旅程总结，对延迟不敏感，强烈推荐走本地免费模型或免费 Flash 小模型</div>
-          </div>
-          <div class="slot-test-group">
-            <span v-if="slotTests.background.text" class="test-badge" :class="{ ok: slotTests.background.ok, fail: slotTests.background.ok === false }">
-              {{ slotTests.background.text }}
-            </span>
-            <button class="pf-btn mini" :disabled="slotTests.background.testing" @click="testSlot('background')">
-              ⚡ 测速
-            </button>
-          </div>
-        </div>
-
-        <div class="mode-row">
-          <button
-            class="mode-pill"
-            :class="{ active: form.background.mode === 'local_only' }"
-            @click="form.background.mode = 'local_only'"
-          >
-            🏠 走本地免费模型 (推荐·后台0账单)
-          </button>
-          <button
-            class="mode-pill"
-            :class="{ active: form.background.mode === 'inherit_chat' }"
-            @click="form.background.mode = 'inherit_chat'"
-          >
-            🔗 复用任务1主模型
-          </button>
-          <button
-            class="mode-pill"
-            :class="{ active: form.background.mode === 'custom' }"
-            @click="form.background.mode = 'custom'"
-          >
-            💸 单独配免费/超低价小模型
-          </button>
-        </div>
-
-        <template v-if="form.background.mode === 'custom'">
-          <div class="tpl-row">
-            <span class="tpl-label">低价/免费模板：</span>
-            <button
-              v-for="tpl in templates"
-              :key="tpl.id"
-              class="tpl-chip"
-              @click="applyTemplateToSlot('background', tpl)"
-            >
-              {{ tpl.label }}
-            </button>
-          </div>
-
-          <div class="field-grid">
-            <label class="field-item">
-              <span>后台接口地址 (Base URL)</span>
-              <input v-model.trim="form.background.base_url" type="text" placeholder="https://.../v1" />
-            </label>
-            <label class="field-item">
-              <span>轻量模型名称 (Flash / Turbo / 7B)</span>
-              <input v-model.trim="form.background.model" type="text" placeholder="如 glm-4-flash / qwen-turbo / Qwen2.5-7B-Instruct" />
-            </label>
-            <label class="field-item full">
-              <div class="key-label-row">
-                <span>API Key（同平台可留空共用任务1密钥）</span>
-                <button v-if="form.background.has_api_key" type="button" class="clear-key-btn" @click="markClearKey('background')">
-                  清空独立 Key
-                </button>
-              </div>
-              <input
-                v-model.trim="form.background.api_key"
-                type="password"
-                autocomplete="off"
-                :placeholder="keyPlaceholder('background', true)"
-                @input="form.background.clear_api_key = false"
-              />
-            </label>
-          </div>
-        </template>
-      </div>
-
-      <!-- 任务槽 4: L3 无人区断网 & 超时熔断本地引擎 -->
-      <div class="slot-card">
-        <div class="slot-head">
-          <div>
-            <div class="slot-title">🛡️ 任务4：L3 无人区断网 & 超时熔断本地保底 <span class="freq-tag">100%离线存活</span></div>
-            <div class="slot-sub">进隧道无信号或云端首包超时自动无缝接管，支持本机或车内局域网算力盒 Ollama / LM Studio</div>
-          </div>
-          <div class="slot-test-group">
-            <span v-if="slotTests.offline.text" class="test-badge" :class="{ ok: slotTests.offline.ok, fail: slotTests.offline.ok === false }">
-              {{ slotTests.offline.text }}
-            </span>
-            <button class="pf-btn mini" :disabled="slotTests.offline.testing" @click="testSlot('offline')">
-              ⚡ 测速
-            </button>
-          </div>
-        </div>
-
-        <div v-if="installedLocalModels.length > 0" class="tpl-row">
-          <span class="tpl-label">检测到已装本地模型：</span>
-          <button
-            v-for="mName in installedLocalModels"
-            :key="mName"
-            class="tpl-chip"
-            :class="{ selected: form.offline.model === mName }"
-            @click="form.offline.model = mName"
-          >
-            {{ mName }}
-          </button>
-        </div>
-
-        <div class="field-grid three">
-          <label class="field-item">
-            <span>本地推理地址 (Ollama /v1)</span>
-            <input v-model.trim="form.offline.base_url" type="text" placeholder="http://127.0.0.1:11434/v1" />
-          </label>
-          <label class="field-item">
-            <span>本地多模态模型名</span>
-            <input v-model.trim="form.offline.model" type="text" placeholder="qwen3.5:9b 或 qwen3.5:4b" />
-          </label>
-          <label class="field-item">
-            <span>云端超时熔断阈值 (秒)</span>
-            <input v-model.number="form.offline.first_token_timeout_sec" type="number" step="0.2" min="0.8" max="15" />
-          </label>
-        </div>
-      </div>
-
-      <div class="bottom-save-row">
-        <button class="pf-btn save wide" :disabled="savingConfig" @click="saveLlmConfig">
-          {{ savingConfig ? '正在保存...' : '💾 保存全部模型路由配置（立即热生效）' }}
-        </button>
-      </div>
-    </div>
-
-    <!-- ==================== TAB 2: 发车前全模块自检 & 手机 GPS 直推 ==================== -->
-    <template v-else-if="report">
-      <div class="pf-subbar">
-        <span v-if="testNote" class="pf-note">{{ testNote }}</span>
-        <div class="pf-actions">
-          <button class="pf-btn mini" @click="sendSamplePhoneGps">
-            📱 联调测试手机GPS包
-          </button>
-          <button v-if="gpsSource === 'phone_push'" class="pf-btn mini" @click="resumeSimCruise">
-            🧪 切回仿真轨迹
-          </button>
-        </div>
-      </div>
-
-      <div class="pf-grid">
-        <div
-          v-for="item in report.items"
-          :key="item.id"
-          class="pf-card"
-          :class="item.status"
-        >
-          <div class="pf-card-top">
-            <span class="status-dot" :class="item.status"></span>
-            <span class="item-name">{{ item.name }}</span>
-            <span class="item-badge" :class="item.status">{{ item.badge }}</span>
-          </div>
-          <div class="item-detail">{{ item.detail }}</div>
-          <div v-if="item.fix_hint" class="item-fix">补齐方式：{{ item.fix_hint }}</div>
-        </div>
-      </div>
-
-      <div class="phone-guide-box">
-        <div class="guide-header">
-          <span>📱 手机离线北斗/GPS 直推地址（同连车内热点，手机装开源 GPSLogger / Traccar 锁屏常驻推送，免公网）：</span>
-        </div>
-        <div class="url-row">
-          <code class="url-code">{{ report.phone_gps_guide.gpslogger_url }}</code>
-          <button
-            class="pf-btn mini"
-            @click="copyUrl(report.phone_gps_guide.gpslogger_url, 'gpslogger')"
-          >
-            {{ copiedKey === 'gpslogger' ? '已复制 ✓' : '复制 GPSLogger 地址' }}
-          </button>
-        </div>
-      </div>
-    </template>
-  </section>
+  </Teleport>
 </template>
 
 <style scoped>
-.preflight-panel {
-  background: rgba(11, 16, 27, 0.98);
-  border: 1px solid rgba(45, 212, 191, 0.38);
-  border-radius: 14px;
-  padding: 11px 13px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  max-height: 74dvh;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
-  flex-shrink: 0;
-}
-
-.pf-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  position: sticky;
-  top: -11px;
-  background: rgba(11, 16, 27, 0.98);
-  padding: 4px 0 7px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
-  z-index: 4;
-}
-
-.pf-tabs {
+.settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: rgba(4, 6, 11, 0.78);
+  backdrop-filter: blur(10px);
   display: flex;
   align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  justify-content: center;
+  padding: 20px;
 }
 
-.tab-pill {
-  background: rgba(15, 23, 42, 0.85);
-  color: #94a3b8;
+.settings-modal {
+  width: min(1100px, 100%);
+  height: min(86dvh, 790px);
+  background: #0b0f17;
   border: 1px solid rgba(148, 163, 184, 0.22);
-  border-radius: 9px;
-  padding: 5px 11px;
-  font-size: 12px;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.tab-pill.active {
-  background: rgba(13, 148, 136, 0.24);
-  color: #99f6e4;
-  border-color: rgba(45, 212, 191, 0.55);
-}
-
-.pf-subbar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.pf-note {
-  font-size: 11px;
-  color: #6ee7b7;
-  background: rgba(16, 185, 129, 0.18);
-  border: 1px solid rgba(52, 211, 153, 0.4);
-  padding: 2px 8px;
-  border-radius: 99px;
-}
-
-.pf-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.pf-btn {
-  background: rgba(30, 41, 59, 0.88);
-  color: #cbd5e1;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  border-radius: 8px;
-  padding: 5px 10px;
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.pf-btn:hover:not(:disabled) {
-  border-color: #2dd4bf;
-  color: #ffffff;
-}
-
-.pf-btn:disabled {
-  opacity: 0.55;
-  cursor: default;
-}
-
-.pf-btn.accent {
-  background: rgba(13, 148, 136, 0.26);
-  border-color: rgba(45, 212, 191, 0.5);
-  color: #99f6e4;
-}
-
-.pf-btn.save {
-  background: rgba(16, 185, 129, 0.24);
-  border-color: rgba(52, 211, 153, 0.6);
-  color: #a7f3d0;
-  font-weight: 700;
-}
-
-.pf-btn.save.wide {
-  width: 100%;
-  padding: 8px 14px;
-  font-size: 12.5px;
-}
-
-.pf-btn.mini {
-  white-space: nowrap;
-  padding: 4px 9px;
-  font-size: 11px;
-}
-
-.pf-close {
-  background: transparent;
-  border: none;
-  color: #94a3b8;
-  font-size: 12px;
-  cursor: pointer;
-  padding: 2px 6px;
-}
-
-.models-body {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-}
-
-.macro-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  background: rgba(15, 23, 42, 0.65);
-  padding: 6px 9px;
-  border-radius: 9px;
-  border: 1px solid rgba(56, 189, 248, 0.2);
-}
-
-.macro-label {
-  font-size: 11px;
-  color: #94a3b8;
-  font-weight: 600;
-}
-
-.macro-chip {
-  background: rgba(30, 41, 59, 0.9);
-  color: #bae6fd;
-  border: 1px solid rgba(56, 189, 248, 0.32);
-  border-radius: 99px;
-  padding: 3px 10px;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.macro-chip:hover {
-  background: rgba(14, 116, 144, 0.35);
-  color: #ffffff;
-}
-
-.save-banner {
-  font-size: 11.5px;
-  color: #a7f3d0;
-  background: rgba(16, 185, 129, 0.16);
-  border: 1px solid rgba(52, 211, 153, 0.42);
-  padding: 6px 10px;
-  border-radius: 8px;
-}
-
-.save-banner.err {
-  color: #fecaca;
-  background: rgba(239, 68, 68, 0.16);
-  border-color: rgba(248, 113, 113, 0.45);
-}
-
-.slot-card {
-  background: rgba(15, 23, 42, 0.78);
-  border: 1px solid rgba(148, 163, 184, 0.2);
-  border-radius: 11px;
-  padding: 9px 11px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-
-.slot-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.slot-title {
-  font-size: 12.5px;
-  font-weight: 700;
+  border-radius: 20px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+  display: grid;
+  grid-template-columns: 236px minmax(0, 1fr);
+  overflow: hidden;
   color: #f1f5f9;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
 }
 
-.freq-tag {
-  font-size: 10px;
-  font-weight: 600;
+/* ==================== 左侧导航栏 ==================== */
+.settings-sidebar {
+  background: #080b11;
+  border-right: 1px solid rgba(148, 163, 184, 0.14);
+  padding: 18px 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 8px 12px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.brand-icon {
+  color: #2dd4bf;
+}
+
+.brand-title {
+  font-size: 15px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.brand-sub {
+  font-size: 12px;
+  color: #64748b;
+  margin-top: 1px;
+}
+
+.sidebar-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+}
+
+.nav-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  padding: 11px 12px;
+  color: #94a3b8;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.nav-item:hover {
+  background: rgba(20, 28, 43, 0.65);
+  color: #e2e8f0;
+}
+
+.nav-item.active {
+  background: rgba(45, 212, 191, 0.13);
+  border-color: rgba(45, 212, 191, 0.36);
+  color: #f8fafc;
+}
+
+.nav-icon {
+  margin-top: 2px;
+  color: #64748b;
+}
+
+.nav-item.active .nav-icon {
+  color: #2dd4bf;
+}
+
+.nav-texts {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.nav-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.nav-sub {
+  font-size: 11.5px;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nav-item.active .nav-sub {
+  color: #94a3b8;
+}
+
+.nav-badge {
+  font-size: 11px;
+  font-weight: 700;
   padding: 1px 7px;
   border-radius: 99px;
-  background: rgba(56, 189, 248, 0.16);
-  color: #7dd3fc;
-}
-
-.freq-tag.save-tag {
   background: rgba(52, 211, 153, 0.16);
   color: #6ee7b7;
 }
 
-.slot-sub {
-  font-size: 10.8px;
-  color: #94a3b8;
-  margin-top: 2px;
+.nav-badge.warn {
+  background: rgba(251, 191, 36, 0.18);
+  color: #fde68a;
 }
 
-.slot-test-group {
-  display: flex;
+.sidebar-footer {
+  padding-top: 10px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.back-btn {
+  width: 100%;
+  height: 40px;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  gap: 7px;
+  background: rgba(20, 28, 43, 0.72);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.back-btn:hover {
+  border-color: #94a3b8;
+  color: #ffffff;
+}
+
+/* ==================== 右侧主工作区 ==================== */
+.settings-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: #0b0f17;
+}
+
+.main-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  background: #0d121c;
   flex-shrink: 0;
 }
 
-.test-badge {
-  font-size: 10.5px;
-  padding: 2px 7px;
-  border-radius: 99px;
-  background: rgba(30, 41, 59, 0.9);
-  color: #cbd5e1;
-  max-width: 210px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.mh-left {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  min-width: 0;
+}
+
+.mh-left h2 {
+  font-size: 18px;
+  font-weight: 800;
+  color: #f8fafc;
   white-space: nowrap;
 }
 
-.test-badge.ok {
-  background: rgba(16, 185, 129, 0.18);
-  color: #6ee7b7;
-  border: 1px solid rgba(52, 211, 153, 0.35);
+.mh-sub {
+  font-size: 12.5px;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.test-badge.fail {
-  background: rgba(239, 68, 68, 0.18);
-  color: #fca5a5;
-  border: 1px solid rgba(248, 113, 113, 0.35);
-}
-
-.mode-row {
+.mh-actions {
   display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
-.mode-pill {
-  background: rgba(9, 13, 22, 0.78);
+.toast-banner {
+  margin: 12px 24px 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  background: rgba(16, 185, 129, 0.15);
+  border: 1px solid rgba(52, 211, 153, 0.4);
+  color: #a7f3d0;
+  flex-shrink: 0;
+}
+
+.toast-banner.err {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+}
+
+.main-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 24px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ==================== 通用规整卡片与表单控件 ==================== */
+.cfg-card {
+  background: #101622;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 14px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cfg-card.row-card,
+.cfg-card.danger-card {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+}
+
+.cfg-card.danger-card {
+  border-color: rgba(251, 191, 36, 0.28);
+  background: rgba(24, 20, 18, 0.72);
+}
+
+.cfg-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.cfg-card-head h3,
+.row-card-info h3 {
+  font-size: 15px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.cfg-card-head p,
+.row-card-info p {
+  font-size: 12.5px;
   color: #94a3b8;
+  margin-top: 3px;
+  line-height: 1.45;
+}
+
+.inline-highlight {
+  color: #5eead4;
+}
+
+.divider-line {
+  height: 1px;
+  background: rgba(148, 163, 184, 0.12);
+}
+
+/* 表单网格 */
+.form-grid {
+  display: grid;
+  gap: 12px 14px;
+}
+
+.form-grid.one {
+  grid-template-columns: 1fr;
+}
+
+.form-grid.two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.form-grid.three {
+  grid-template-columns: 1.4fr 1.1fr 0.8fr;
+}
+
+.form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+}
+
+.form-field.full {
+  grid-column: 1 / -1;
+}
+
+.field-head-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.form-field input,
+.form-field select,
+.compact-input {
+  height: 38px;
+  background: #080b12;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 9px;
+  padding: 0 12px;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s ease;
+}
+
+.form-field textarea {
+  background: #080b12;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  outline: none;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.form-field input:focus,
+.form-field select:focus,
+.form-field textarea:focus,
+.compact-input:focus {
+  border-color: #2dd4bf;
+}
+
+/* 列表式开关行 (iOS / HarmonyOS 风格) */
+.setting-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+}
+
+.setting-row.compact-top {
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.sr-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sr-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #f1f5f9;
+}
+
+.sr-desc {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.ui-switch {
+  width: 46px;
+  height: 26px;
+  border-radius: 99px;
+  background: rgba(51, 65, 85, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  padding: 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  transition: all 0.18s ease;
+}
+
+.ui-switch.on {
+  background: rgba(16, 185, 129, 0.85);
+  border-color: #34d399;
+}
+
+.ui-switch-knob {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #f8fafc;
+  transform: translateX(0);
+  transition: transform 0.18s ease;
+}
+
+.ui-switch.on .ui-switch-knob {
+  transform: translateX(20px);
+}
+
+/* 分段选择器 */
+.segmented-bar {
+  display: inline-flex;
+  background: #080b12;
   border: 1px solid rgba(148, 163, 184, 0.22);
-  border-radius: 8px;
-  padding: 4px 9px;
-  font-size: 11px;
+  border-radius: 10px;
+  padding: 3px;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.seg-btn {
+  background: transparent;
+  color: #94a3b8;
+  border: none;
+  border-radius: 7px;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.segmented-bar.compact .seg-btn {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.seg-btn:hover {
+  color: #e2e8f0;
+}
+
+.seg-btn.active {
+  background: rgba(45, 212, 191, 0.2);
+  color: #99f6e4;
+}
+
+/* 按钮体系 */
+.btn-primary,
+.btn-accent,
+.btn-secondary,
+.btn-warn,
+.btn-danger,
+.btn-test {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 9px;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s ease;
+}
+
+.btn-primary {
+  background: #0d9488;
+  border: 1px solid #14b8a6;
+  color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #0f766e;
+}
+
+.btn-accent {
+  background: rgba(45, 212, 191, 0.16);
+  border: 1px solid rgba(45, 212, 191, 0.45);
+  color: #99f6e4;
+}
+
+.btn-secondary {
+  background: rgba(30, 41, 59, 0.8);
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  color: #cbd5e1;
+}
+
+.btn-secondary:hover {
+  border-color: #94a3b8;
+  color: #ffffff;
+}
+
+.btn-warn {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.42);
+  color: #fde68a;
+}
+
+.btn-danger {
+  background: rgba(220, 38, 38, 0.28);
+  border: 1px solid #f87171;
+  color: #fecaca;
+}
+
+.btn-test {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+  background: rgba(30, 41, 59, 0.75);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  color: #cbd5e1;
+}
+
+.btn-test:hover:not(:disabled) {
+  border-color: #2dd4bf;
+  color: #99f6e4;
+}
+
+.icon-close-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: transparent;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  color: #94a3b8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.icon-close-btn:hover {
+  color: #ffffff;
+  border-color: #94a3b8;
+}
+
+.btn-ghost-sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 7px;
+  background: rgba(14, 116, 144, 0.22);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  color: #7dd3fc;
+  font-size: 12px;
   font-weight: 600;
   cursor: pointer;
 }
 
-.mode-pill.active {
-  background: rgba(45, 212, 191, 0.18);
-  color: #99f6e4;
-  border-color: rgba(45, 212, 191, 0.55);
-}
-
-.tpl-row {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-
-.tpl-label {
-  font-size: 10.5px;
-  color: #94a3b8;
-}
-
-.tpl-chip {
-  background: rgba(30, 41, 59, 0.75);
-  color: #cbd5e1;
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  border-radius: 6px;
-  padding: 2px 7px;
-  font-size: 10.5px;
+.text-danger-btn {
+  background: transparent;
+  border: none;
+  color: #fca5a5;
+  font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
 }
 
-.tpl-chip:hover,
-.tpl-chip.selected {
+.inline-actions,
+.confirm-pill-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* 标签胶囊与模板条 */
+.chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.choice-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  background: #080b12;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #cbd5e1;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.choice-chip.active {
+  background: rgba(45, 212, 191, 0.16);
+  border-color: #2dd4bf;
+  color: #f8fafc;
+}
+
+.chip-day {
+  font-size: 11px;
+  color: #99f6e4;
+  background: rgba(45, 212, 191, 0.16);
+  padding: 1px 6px;
+  border-radius: 99px;
+}
+
+.template-strip,
+.inline-local-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  background: rgba(8, 11, 18, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.12);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+
+.strip-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.ghost-chip {
+  background: rgba(30, 41, 59, 0.65);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 7px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ghost-chip:hover,
+.ghost-chip.active {
   border-color: #38bdf8;
   color: #e0f2fe;
   background: rgba(14, 116, 144, 0.28);
 }
 
-.field-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
-}
-
-.field-grid.three {
-  grid-template-columns: 1.5fr 1.1fr 0.8fr;
-}
-
-.field-item {
+.sub-panel {
+  background: #080b12;
+  border: 1px dashed rgba(45, 212, 191, 0.4);
+  border-radius: 12px;
+  padding: 14px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  font-size: 10.8px;
+  gap: 12px;
+}
+
+.sub-panel-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.pill-tag {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: rgba(148, 163, 184, 0.16);
   color: #cbd5e1;
 }
 
-.field-item.full {
-  grid-column: 1 / -1;
+.pill-tag.cyan {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
 }
 
-.field-item input {
-  background: rgba(9, 12, 20, 0.92);
-  color: #f1f5f9;
-  border: 1px solid rgba(148, 163, 184, 0.26);
-  border-radius: 7px;
-  padding: 5px 8px;
+.pill-tag.emerald {
+  background: rgba(52, 211, 153, 0.16);
+  color: #6ee7b7;
+}
+
+/* 黑匣子三联统计块 */
+.stat-tiles {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.stat-tile {
+  background: #101622;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.st-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: #94a3b8;
+}
+
+.st-val {
+  font-size: 26px;
+  font-weight: 900;
+  color: #f8fafc;
+}
+
+.st-val.cyan {
+  color: #5eead4;
+}
+
+.st-val.amber {
+  color: #fcd34d;
+}
+
+.st-val small {
+  font-size: 13px;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.st-sub {
   font-size: 11.5px;
-  outline: none;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.field-item input:focus {
-  border-color: #2dd4bf;
-}
-
-.key-label-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.clear-key-btn {
-  background: transparent;
-  border: none;
-  color: #fca5a5;
-  font-size: 10.5px;
-  cursor: pointer;
-  padding: 0;
-}
-
-.toggle-row {
-  display: flex;
-  align-items: center;
+/* 大模型路由预设与槽位卡 */
+.preset-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
-.check-label {
+.preset-card {
+  text-align: left;
+  background: #101622;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+  color: #cbd5e1;
+  transition: all 0.15s ease;
+}
+
+.preset-card:hover,
+.preset-card.active {
+  border-color: #2dd4bf;
+  background: rgba(13, 148, 136, 0.15);
+}
+
+.pc-top {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 11px;
+  gap: 7px;
+  font-size: 13.5px;
+  color: #f8fafc;
+}
+
+.preset-card span {
+  font-size: 11.5px;
+  color: #94a3b8;
+  line-height: 1.4;
+}
+
+.slot-box {
+  gap: 12px;
+}
+
+.slot-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.slot-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.slot-index {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: rgba(45, 212, 191, 0.12);
+  border: 1px solid rgba(45, 212, 191, 0.3);
+  color: #5eead4;
+  font-size: 12.5px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.slot-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
+  color: #f8fafc;
+}
+
+.slot-meta p {
+  font-size: 12px;
+  color: #94a3b8;
+  margin-top: 2px;
+}
+
+.slot-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.slot-test-result {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.7);
   color: #cbd5e1;
-  cursor: pointer;
 }
 
-.bottom-save-row {
-  padding-top: 2px;
+.slot-test-result.ok {
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+  color: #6ee7b7;
 }
 
+.slot-test-result.fail {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+}
+
+.compact-input {
+  width: 170px;
+  margin-left: auto;
+}
+
+/* 发车自检网格 */
 .pf-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
+  gap: 12px;
 }
 
-.pf-card {
-  background: rgba(15, 23, 42, 0.72);
-  border: 1px solid rgba(148, 163, 184, 0.18);
-  border-radius: 10px;
-  padding: 7px 9px;
+.pf-item-card {
+  background: #101622;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 12px;
+  padding: 13px 15px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-}
-
-.pf-card.ready {
-  border-color: rgba(52, 211, 153, 0.28);
-}
-
-.pf-card.degraded {
-  border-color: rgba(251, 191, 36, 0.32);
-}
-
-.pf-card.missing {
-  border-color: rgba(248, 113, 113, 0.45);
-}
-
-.pf-card-top {
-  display: flex;
-  align-items: center;
   gap: 6px;
 }
 
-.status-dot {
+.pf-item-card.ready {
+  border-color: rgba(52, 211, 153, 0.28);
+}
+
+.pf-item-card.degraded {
+  border-color: rgba(251, 191, 36, 0.34);
+}
+
+.pf-item-card.missing {
+  border-color: rgba(248, 113, 113, 0.45);
+}
+
+.pf-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pf-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   flex-shrink: 0;
 }
 
-.status-dot.ready {
+.pf-dot.ready {
   background: #34d399;
   box-shadow: 0 0 8px rgba(52, 211, 153, 0.6);
 }
 
-.status-dot.degraded {
+.pf-dot.degraded {
   background: #fbbf24;
-  box-shadow: 0 0 8px rgba(251, 191, 36, 0.5);
 }
 
-.status-dot.missing {
+.pf-dot.missing {
   background: #f87171;
-  box-shadow: 0 0 8px rgba(248, 113, 113, 0.6);
 }
 
-.item-name {
-  font-size: 12px;
-  font-weight: 700;
-  color: #f1f5f9;
+.pf-name {
+  font-size: 13.5px;
+  color: #f8fafc;
 }
 
-.item-badge {
+.pf-status-pill {
   margin-left: auto;
-  font-size: 10.5px;
-  font-weight: 600;
-  padding: 1px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
   border-radius: 99px;
 }
 
-.item-badge.ready {
+.pf-status-pill.ready {
   background: rgba(52, 211, 153, 0.15);
   color: #6ee7b7;
 }
 
-.item-badge.degraded {
+.pf-status-pill.degraded {
   background: rgba(251, 191, 36, 0.16);
   color: #fde68a;
 }
 
-.item-badge.missing {
+.pf-status-pill.missing {
   background: rgba(248, 113, 113, 0.2);
   color: #fecaca;
 }
 
-.item-detail {
-  font-size: 11px;
+.pf-detail {
+  font-size: 12px;
   color: #94a3b8;
-  line-height: 1.35;
+  line-height: 1.45;
 }
 
-.item-fix {
-  font-size: 10.5px;
+.pf-fix {
+  font-size: 11.5px;
   color: #fcd34d;
-  line-height: 1.35;
+  line-height: 1.4;
 }
 
-.phone-guide-box {
-  background: rgba(9, 13, 22, 0.88);
-  border: 1px dashed rgba(56, 189, 248, 0.35);
-  border-radius: 10px;
-  padding: 7px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.guide-header {
-  font-size: 11px;
-  color: #bae6fd;
-  font-weight: 600;
-}
-
-.url-row {
+.url-copy-box {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
+  background: #080b12;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 10px;
+  padding: 8px 12px;
 }
 
-.url-code {
+.url-copy-box code {
   flex: 1;
   min-width: 0;
   overflow-x: auto;
   white-space: nowrap;
-  font-family: monospace;
-  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
   color: #67e8f9;
-  background: rgba(15, 23, 42, 0.85);
-  padding: 4px 8px;
-  border-radius: 6px;
 }
 
-@media (max-width: 960px) {
-  .field-grid,
-  .field-grid.three,
+.empty-state {
+  padding: 36px;
+  text-align: center;
+  color: #64748b;
+  font-size: 13.5px;
+}
+
+/* 语音词库输入条与标签胶囊 */
+.vocab-input-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.vocab-flex-input {
+  flex: 1;
+  min-width: 0;
+  height: 38px;
+  background: #080b12;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 9px;
+  padding: 0 12px;
+  font-size: 13px;
+  outline: none;
+}
+
+.vocab-flex-input:focus {
+  border-color: #2dd4bf;
+}
+
+.pair-input-bar {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.pair-input-bar input {
+  height: 38px;
+  background: #080b12;
+  color: #f8fafc;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 9px;
+  padding: 0 12px;
+  font-size: 13px;
+  outline: none;
+  min-width: 0;
+}
+
+.pair-input-bar input:focus {
+  border-color: #2dd4bf;
+}
+
+.pair-arrow {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #64748b;
+}
+
+.vocab-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 8px 0 12px;
+  border-radius: 8px;
+  background: #080b12;
+  border: 1px solid rgba(45, 212, 191, 0.28);
+  color: #e2e8f0;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.vocab-tag.pair {
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+.wrong-txt {
+  color: #94a3b8;
+  text-decoration: line-through;
+}
+
+.pair-arrow-sm {
+  color: #64748b;
+  font-size: 11px;
+}
+
+.vocab-tag strong {
+  color: #99f6e4;
+}
+
+.tag-del {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: #64748b;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.tag-del:hover {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+}
+
+@media (max-width: 900px) {
+  .settings-modal {
+    grid-template-columns: 1fr;
+    height: 92dvh;
+  }
+  .settings-sidebar {
+    border-right: none;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    padding: 12px;
+    gap: 8px;
+  }
+  .sidebar-nav {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+  .nav-sub,
+  .sidebar-footer {
+    display: none;
+  }
+  .form-grid.two,
+  .form-grid.three,
+  .preset-cards,
+  .stat-tiles,
   .pf-grid {
     grid-template-columns: 1fr;
+  }
+  .cfg-card.row-card,
+  .cfg-card.danger-card,
+  .setting-row {
+    flex-direction: column;
+    align-items: flex-start;
   }
 }
 </style>

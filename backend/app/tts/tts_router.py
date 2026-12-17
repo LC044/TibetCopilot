@@ -31,6 +31,8 @@ from typing import Any
 import httpx
 import numpy as np
 
+from .pronunciation_lexicon import TTSPronunciationLexicon
+
 VOICE_PRESET_MAP: dict[str, dict[str, Any]] = {
     "xiaoyi": {
         "label": "灵动少女·晓伊",
@@ -73,10 +75,10 @@ VOICE_PRESET_MAP: dict[str, dict[str, Any]] = {
     "moss": {
         "label": "MOSS·550W科幻",
         "edge_voice": "zh-CN-YunyangNeural",
-        "edge_rate": "-4%",
-        "edge_pitch": "-8Hz",
+        "edge_rate": "-3%",
+        "edge_pitch": "-3Hz",
         "kokoro_sid": 52,  # zm_yunyang 沉稳冷峻男低音
-        "kokoro_speed": 0.96,
+        "kokoro_speed": 0.97,
     },
 }
 
@@ -89,20 +91,29 @@ class TTSRouter:
         volc_cluster: str = "volcano_tts",
         volc_voice_type: str = "zh_female_vv_uranus_bigtts",
         custom_remote_tts_url: str = "",
+        local_cosyvoice_url: str = "http://127.0.0.1:9880/tts",
         sherpa_tts_dir: str = "",
         voice_preset: str = "xiaoyi",
+        lexicon_path: Path | None = None,
     ) -> None:
         self.volc_appid = volc_appid
         self.volc_access_token = volc_access_token
         self.volc_cluster = volc_cluster
         self.volc_voice_type = volc_voice_type
         self.custom_remote_tts_url = custom_remote_tts_url
+        self.local_cosyvoice_url = local_cosyvoice_url
         self.sherpa_tts_dir = Path(sherpa_tts_dir) if sherpa_tts_dir else None
         self.voice_preset = voice_preset if voice_preset in VOICE_PRESET_MAP else "xiaoyi"
+        self.lexicon = TTSPronunciationLexicon(lexicon_path)
 
         self._offline_tts: Any = None
         self._is_kokoro: bool = False
         self.sherpa_tts_ready = False
+        self.cosyvoice_ready = False
+        self._cosy_proc: subprocess.Popen[Any] | None = None
+        self._cosy_http: httpx.AsyncClient | None = None
+        self._cosy_loop: asyncio.AbstractEventLoop | None = None
+        self._cosy_retry_after_mono: float = 0.0
         self._edge_connector: Any = None
         self._edge_loop: asyncio.AbstractEventLoop | None = None
         self._edge_cooldown_until: float = 0.0
@@ -118,7 +129,11 @@ class TTSRouter:
             "label": meta["label"],
             "edge_voice": meta["edge_voice"],
             "kokoro_sid": meta["kokoro_sid"],
-            "offline_engine": "kokoro_v1" if self._is_kokoro else "sherpa_vits",
+            "offline_engine": (
+                "cosyvoice2_gpu"
+                if self.cosyvoice_ready
+                else ("kokoro_v1" if self._is_kokoro else "sherpa_vits")
+            ),
         }
 
     @property
@@ -217,6 +232,82 @@ class TTSRouter:
         except Exception:
             self.sherpa_tts_ready = False
 
+    def _get_local_cosy_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._cosy_http is None or self._cosy_http.is_closed or self._cosy_loop is not loop:
+            self._cosy_http = httpx.AsyncClient(
+                trust_env=False,
+                timeout=httpx.Timeout(14.0, connect=0.35),
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+            )
+            self._cosy_loop = loop
+        return self._cosy_http
+
+    async def _stream_cosyvoice2_chunks(self, clean_text: str, active_preset: str) -> AsyncIterator[tuple[bytes, str]]:
+        """优先连接本地 `/tts_stream` 长度帧协议实现 ~450ms 首包分片流式下发，兼容旧版单包 `/tts`。"""
+        base_target = (self.custom_remote_tts_url or self.local_cosyvoice_url or "").strip()
+        if not base_target:
+            return
+        now = time.monotonic()
+        if not self.custom_remote_tts_url and now < self._cosy_retry_after_mono:
+            return
+
+        client = self._get_local_cosy_client()
+        if not self.custom_remote_tts_url and base_target.endswith("/tts"):
+            stream_url = base_target + "_stream"
+            try:
+                async with client.stream(
+                    "POST",
+                    stream_url,
+                    json={"text": clean_text, "preset": active_preset},
+                ) as resp:
+                    if resp.status_code == 200:
+                        self.cosyvoice_ready = True
+                        self._cosy_retry_after_mono = 0.0
+                        buf = bytearray()
+                        yielded_any = False
+                        async for raw_bytes in resp.aiter_bytes():
+                            if not raw_bytes:
+                                continue
+                            buf.extend(raw_bytes)
+                            while len(buf) >= 5:
+                                is_last_flag, frame_len = struct.unpack(">BI", buf[:5])
+                                if len(buf) < 5 + frame_len:
+                                    break
+                                frame = bytes(buf[5 : 5 + frame_len])
+                                del buf[: 5 + frame_len]
+                                if len(frame) > 128:
+                                    yielded_any = True
+                                    yield (frame, "audio/wav" if is_last_flag else "audio/wav;part=1")
+                        if yielded_any:
+                            return
+                    elif resp.status_code == 503:
+                        self._cosy_retry_after_mono = now + 5.0
+                        return
+            except Exception:
+                self.cosyvoice_ready = False
+                self._cosy_retry_after_mono = now + 10.0
+                return
+
+        try:
+            resp = await client.post(
+                base_target,
+                json={"text": clean_text, "preset": active_preset},
+            )
+            if resp.status_code == 200 and resp.content and len(resp.content) > 256:
+                self.cosyvoice_ready = True
+                self._cosy_retry_after_mono = 0.0
+                mime = resp.headers.get("content-type", "audio/wav").split(";")[0]
+                yield (resp.content, mime)
+                return
+            if resp.status_code == 503:
+                self._cosy_retry_after_mono = now + 5.0
+            else:
+                self._cosy_retry_after_mono = now + 10.0
+        except Exception:
+            self.cosyvoice_ready = False
+            self._cosy_retry_after_mono = now + 10.0
+
     async def synthesize_sentence_stream(
         self,
         text: str,
@@ -225,30 +316,33 @@ class TTSRouter:
     ) -> AsyncIterator[tuple[bytes, str, str]]:
         """
         合成单句语音并以流式块产出 (audio_bytes, mime_type, provider_name)。
-        支持 voice_override 在险段护航或呼叫 MOSS 场景下临时切入 MOSS 550W 科幻男低音。
+        优先级：本机 RTX 4090 CosyVoice2-0.5B 超拟真流式引擎 (全离线可用) -> 火山引擎豆包 BigTTS -> Edge Neural -> 本地 Kokoro v1.0 保底。
         """
         clean = text.strip()
         if not clean:
             return
 
+        # 统一在声学合成前应用专有词与多音字发音词典（如 550W -> 五五零W, 川藏线 -> 川葬线, 新都桥 -> 新督桥），不影响屏幕字幕
+        spoken_text = self.lexicon.apply(clean)
         active_preset = voice_override if (voice_override in VOICE_PRESET_MAP) else self.voice_preset
 
-        if network_tier == "L1":
-            if self.custom_remote_tts_url and active_preset != "moss":
-                try:
-                    async with httpx.AsyncClient(timeout=2.5) as client:
-                        resp = await client.post(self.custom_remote_tts_url, json={"text": clean})
-                        if resp.status_code == 200 and resp.content:
-                            mime = resp.headers.get("content-type", "audio/wav").split(";")[0]
-                            yield (resp.content, mime, "remote_4090_tts")
-                            return
-                except Exception:
-                    pass
+        # 1. 本机 GPU (RTX 4090) CosyVoice2-0.5B 超拟真离线流式语音（L1/L2/L3 全网况通用）
+        is_local_cosy = ("127.0.0.1" in (self.custom_remote_tts_url or self.local_cosyvoice_url)) or (
+            "localhost" in (self.custom_remote_tts_url or self.local_cosyvoice_url)
+        )
+        if is_local_cosy or network_tier == "L1":
+            got_cosy = False
+            async for audio_b, mime in self._stream_cosyvoice2_chunks(spoken_text, active_preset):
+                got_cosy = True
+                yield (audio_b, mime, "local_cosyvoice2_gpu")
+            if got_cosy:
+                return
 
+        if network_tier == "L1":
             if self.volc_configured and active_preset != "moss":
                 got_chunk = False
                 try:
-                    async for chunk in self._volcano_doubao_ws_stream(clean):
+                    async for chunk in self._volcano_doubao_ws_stream(spoken_text):
                         got_chunk = True
                         yield (chunk, "audio/mpeg", "volc_doubao_bigtts")
                     if got_chunk:
@@ -260,7 +354,7 @@ class TTSRouter:
             if time.monotonic() >= self._edge_cooldown_until:
                 try:
                     mp3_bytes = await asyncio.wait_for(
-                        self._synthesize_edge_neural(clean, preset=active_preset), timeout=1.35
+                        self._synthesize_edge_neural(spoken_text, preset=active_preset), timeout=1.35
                     )
                     if mp3_bytes:
                         yield (mp3_bytes, "audio/mpeg", f"edge_neural_{active_preset}")
@@ -269,12 +363,78 @@ class TTSRouter:
                     self._edge_cooldown_until = time.monotonic() + 300.0
 
         # L2 / L3 或云端降级 -> 本地 Kokoro / Sherpa 离线合成
-        wav_bytes, provider = await self._synthesize_local_offline(clean, preset=active_preset)
+        wav_bytes, provider = await self._synthesize_local_offline(spoken_text, preset=active_preset)
         if wav_bytes:
             yield (wav_bytes, "audio/wav", provider)
 
+    async def ensure_local_cosyvoice_service(self, root_dir: Path) -> bool:
+        """若本机已部署 CosyVoice2-0.5B GPU 环境但尚未启动 :9880 服务，由主控后台无头自动拉起并预热。"""
+        target_url = (self.custom_remote_tts_url or self.local_cosyvoice_url or "").strip()
+        if not target_url or ("127.0.0.1" not in target_url and "localhost" not in target_url):
+            return False
+        health_url = target_url.rsplit("/", 1)[0] + "/health"
+        client = self._get_local_cosy_client()
+        try:
+            r = await client.get(health_url)
+            if r.status_code == 200 and r.json().get("ready"):
+                self.cosyvoice_ready = True
+                self._cosy_retry_after_mono = 0.0
+                return True
+        except Exception:
+            pass
+
+        cosy_py = root_dir / "data" / "models" / "cosyvoice_engine" / ".venv" / "Scripts" / "python.exe"
+        cosy_yaml = root_dir / "data" / "models" / "CosyVoice2-0.5B" / "cosyvoice2.yaml"
+        cosy_script = root_dir / "scripts" / "cosyvoice_server.py"
+        if not (cosy_py.is_file() and cosy_yaml.is_file() and cosy_script.is_file()):
+            return False
+
+        if self._cosy_proc is None or self._cosy_proc.poll() is not None:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                self._cosy_proc = subprocess.Popen(
+                    [str(cosy_py), "-u", str(cosy_script), "--port", "9880"],
+                    cwd=str(root_dir),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+            except Exception:
+                return False
+
+        for _ in range(32):
+            await asyncio.sleep(1.0)
+            try:
+                r = await client.get(health_url)
+                if r.status_code == 200 and r.json().get("ready"):
+                    self.cosyvoice_ready = True
+                    self._cosy_retry_after_mono = 0.0
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def stop_managed_cosyvoice(self) -> None:
+        if self._cosy_proc is not None and self._cosy_proc.poll() is None:
+            try:
+                self._cosy_proc.terminate()
+            except Exception:
+                pass
+            self._cosy_proc = None
+
     async def probe_edge_availability(self) -> bool:
-        """开机后台无感预探测微软 Edge-TTS 链路延迟：若国内网络被限速 (>1.2s) 提前开启熔断，确保第一句对话就走 300ms 本地 Kokoro 零卡顿。"""
+        """开机后台无感预探测本地 CosyVoice2-0.5B GPU 引擎与微软 Edge-TTS 链路状态。"""
+        target_url = (self.custom_remote_tts_url or self.local_cosyvoice_url or "").strip()
+        if target_url:
+            health_url = target_url.rsplit("/", 1)[0] + "/health"
+            try:
+                client = self._get_local_cosy_client()
+                r = await client.get(health_url)
+                if r.status_code == 200 and r.json().get("ready"):
+                    self.cosyvoice_ready = True
+                    self._cosy_retry_after_mono = 0.0
+            except Exception:
+                pass
         if self.volc_configured:
             return True
         try:

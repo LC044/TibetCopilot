@@ -13,6 +13,8 @@ import asyncio
 import base64
 import io
 import re
+import shutil
+import subprocess
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,6 +24,18 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 from .camera_service import build_gps_exif_bytes
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
+
+
+def _find_ffmpeg_bin() -> str | None:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for candidate in (r"D:\Programs\ffmpeg\bin\ffmpeg.exe", r"C:\ffmpeg\bin\ffmpeg.exe"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
 
 LEFT_VIEW_KEYWORDS = ("左边", "左窗", "左侧", "左后", "左手边")
 RIGHT_VIEW_KEYWORDS = ("右边", "右窗", "右侧", "副驾窗", "右手边")
@@ -77,6 +91,8 @@ class CameraRigService:
 
         self._latest_frames: dict[str, Image.Image] = {}
         self._live_uvc_slots: set[str] = set()
+        self._video_tasks: dict[str, asyncio.Task[None]] = {}
+        self._video_status: dict[str, dict[str, Any]] = {}
         self._onset_latch: OnsetLatchSnapshot | None = None
         self._running = False
         self._tasks: list[asyncio.Task[None]] = []
@@ -89,21 +105,209 @@ class CameraRigService:
     def live_uvc_slots(self) -> list[str]:
         return sorted(self._live_uvc_slots)
 
+    @staticmethod
+    def _is_video_file_source(src: str) -> bool:
+        if not src or src.isdigit() or src.lower() == "mock":
+            return False
+        p = Path(src)
+        return p.suffix.lower() in VIDEO_EXTENSIONS and p.is_file()
+
+    def inject_external_frame(self, slot: str, img: Image.Image, mark_live: bool = True) -> None:
+        """向指定机位直接注入真实行车帧（供离线实拍回放调参与测试 0ms 驱动）。"""
+        if slot not in self.slot_mapping:
+            self.slot_mapping[slot] = "injected"
+        self._latest_frames[slot] = img.convert("RGB")
+        if mark_live:
+            self._live_uvc_slots.add(slot)
+
+    def get_video_replay_status(self) -> dict[str, dict[str, Any]]:
+        return {k: dict(v) for k, v in self._video_status.items()}
+
     async def start(self) -> None:
         self._running = True
-        for slot, src in self.slot_mapping.items():
+        for slot, src in list(self.slot_mapping.items()):
             if src.isdigit() and (self.run_mode == "real" or self.enable_hybrid_uvc):
                 task = asyncio.create_task(self._uvc_slot_loop(slot, int(src)))
                 self._tasks.append(task)
+            elif self._is_video_file_source(src):
+                await self.mount_video_source(slot=slot, video_path=src, speed_multiplier=1.0, start_sec=0.0, loop=True)
 
     async def stop(self) -> None:
         self._running = False
         for t in self._tasks:
             t.cancel()
         self._tasks.clear()
+        for vt in self._video_tasks.values():
+            vt.cancel()
+        self._video_tasks.clear()
+        self._video_status.clear()
+
+    @staticmethod
+    def _probe_video_duration_sync(video_path: Path) -> float:
+        try:
+            import cv2  # type: ignore
+
+            cap = cv2.VideoCapture(str(video_path))
+            if not cap or not cap.isOpened():
+                return 0.0
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+            cap.release()
+            return round(frames / fps, 2) if fps > 0 and frames > 0 else 0.0
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _decode_video_frame_at_sync(video_path: Path, t_sec: float, ffmpeg_bin: str | None) -> Image.Image | None:
+        if ffmpeg_bin:
+            cmd = [
+                ffmpeg_bin,
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{max(0.0, t_sec):.2f}",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=1280:-1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "4",
+                "-",
+            ]
+            res = subprocess.run(cmd, capture_output=True, check=False, timeout=8)
+            if res.returncode == 0 and res.stdout:
+                return Image.open(io.BytesIO(res.stdout)).convert("RGB")
+
+        try:
+            import cv2  # type: ignore
+
+            cap = cv2.VideoCapture(str(video_path))
+            if not cap or not cap.isOpened():
+                return None
+            if t_sec > 0:
+                cap.set(cv2.CAP_PROP_POS_MSEC, t_sec * 1000.0)
+            ok, frame = cap.read()
+            cap.release()
+            if not ok or frame is None:
+                return None
+            h, w = frame.shape[:2]
+            if w > 1280:
+                new_h = max(180, int(h * (1280.0 / w)))
+                frame = cv2.resize(frame, (1280, new_h))
+            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            return Image.fromarray(rgb)
+        except Exception:
+            return None
+
+    async def unmount_video_source(self, slot: str = "front") -> dict[str, Any]:
+        old_task = self._video_tasks.pop(slot, None)
+        if old_task is not None:
+            old_task.cancel()
+        self._video_status.pop(slot, None)
+        self._live_uvc_slots.discard(slot)
+        self._latest_frames.pop(slot, None)
+        return {"ok": True, "slot": slot, "active": False}
+
+    async def mount_video_source(
+        self,
+        slot: str = "front",
+        video_path: str = "",
+        speed_multiplier: float = 1.0,
+        start_sec: float = 0.0,
+        loop: bool = True,
+    ) -> dict[str, Any]:
+        """动态挂载真实行车记录仪/运动相机 `.mp4` 视频作为指定机位实时画面源（支持倍速仿真回放）。"""
+        clean_path = video_path.strip()
+        if not clean_path:
+            return await self.unmount_video_source(slot)
+
+        vp = Path(clean_path)
+        if not vp.is_file():
+            return {"ok": False, "error": f"video_not_found:{clean_path}"}
+
+        await self.unmount_video_source(slot)
+        if slot not in self.slot_mapping:
+            self.slot_mapping[slot] = str(vp)
+
+        ffmpeg_bin = _find_ffmpeg_bin()
+        duration_sec = await asyncio.to_thread(self._probe_video_duration_sync, vp)
+        init_t = max(0.0, min(start_sec, max(0.0, duration_sec - 0.5)) if duration_sec > 0 else start_sec)
+        first_frame = await asyncio.to_thread(self._decode_video_frame_at_sync, vp, init_t, ffmpeg_bin)
+        if first_frame is None:
+            return {"ok": False, "error": f"video_decode_failed:{vp.name}"}
+
+        spd = max(0.25, min(16.0, float(speed_multiplier or 1.0)))
+        self._latest_frames[slot] = first_frame
+        self._live_uvc_slots.add(slot)
+        self._video_status[slot] = {
+            "slot": slot,
+            "video_path": str(vp),
+            "video_name": vp.name,
+            "current_sec": round(init_t, 1),
+            "duration_sec": duration_sec,
+            "speed_multiplier": spd,
+            "loop": bool(loop),
+            "active": True,
+        }
+        task = asyncio.create_task(
+            self._video_slot_loop(
+                slot=slot,
+                video_path=vp,
+                duration_sec=duration_sec,
+                start_sec=init_t,
+                speed_multiplier=spd,
+                loop=loop,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+        )
+        self._video_tasks[slot] = task
+        return {"ok": True, **self._video_status[slot]}
+
+    async def _video_slot_loop(
+        self,
+        slot: str,
+        video_path: Path,
+        duration_sec: float,
+        start_sec: float,
+        speed_multiplier: float,
+        loop: bool,
+        ffmpeg_bin: str | None,
+    ) -> None:
+        anchor_mono = time.monotonic()
+        try:
+            while True:
+                await asyncio.sleep(1.0)
+                elapsed = (time.monotonic() - anchor_mono) * speed_multiplier
+                cur_t = start_sec + elapsed
+                if duration_sec > 1.0 and cur_t >= (duration_sec - 0.4):
+                    if loop:
+                        start_sec = 0.0
+                        anchor_mono = time.monotonic()
+                        cur_t = 0.0
+                    else:
+                        if slot in self._video_status:
+                            self._video_status[slot]["active"] = False
+                        break
+                frame = await asyncio.to_thread(self._decode_video_frame_at_sync, video_path, cur_t, ffmpeg_bin)
+                if frame is not None:
+                    self._latest_frames[slot] = frame
+                    self._live_uvc_slots.add(slot)
+                    if slot in self._video_status:
+                        self._video_status[slot]["current_sec"] = round(cur_t, 1)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if slot in self._video_status:
+                self._video_status[slot]["active"] = False
 
     async def _uvc_slot_loop(self, slot: str, device_index: int) -> None:
-        """单路 UVC 1fps MJPG 硬件压缩低功耗环形抽帧，3 路总带宽 <15Mbps，CPU <1.5%。"""
+        """单路 UVC 1fps MJPG 硬件压缩低功耗环形抽帧，支持颠簸掉线 5 秒自动热重连。"""
         cap: Any = None
         try:
             import cv2  # type: ignore
@@ -117,17 +321,35 @@ class CameraRigService:
                 c.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
                 return c
 
-            cap = await asyncio.to_thread(_open_cam)
-            if cap is None:
-                return
-
-            self._live_uvc_slots.add(slot)
+            fail_streak = 0
             while self._running:
+                if cap is None:
+                    cap = await asyncio.to_thread(_open_cam)
+                    if cap is None:
+                        self._live_uvc_slots.discard(slot)
+                        await asyncio.sleep(5.0)
+                        continue
+                    self._live_uvc_slots.add(slot)
+                    fail_streak = 0
+
                 ok, frame = await asyncio.to_thread(cap.read)
                 if ok and frame is not None:
+                    fail_streak = 0
                     rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     self._latest_frames[slot] = Image.fromarray(rgb)
-                await asyncio.sleep(1.0)
+                    await asyncio.sleep(1.0)
+                else:
+                    fail_streak += 1
+                    if fail_streak >= 3:
+                        self._live_uvc_slots.discard(slot)
+                        try:
+                            await asyncio.to_thread(cap.release)
+                        except Exception:
+                            pass
+                        cap = None
+                        await asyncio.sleep(5.0)
+                    else:
+                        await asyncio.sleep(1.0)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -176,9 +398,15 @@ class CameraRigService:
         self._onset_latch = None
 
     def _render_slot_mock_view(
-        self, slot: str, milestone_name: str, altitude_m: float, lat: float, lng: float
+        self,
+        slot: str,
+        milestone_name: str,
+        altitude_m: float,
+        lat: float,
+        lng: float,
+        scene_variant: str = "",
     ) -> Image.Image:
-        """按机位槽位生成具有鲜明方位特征的川藏南线高原仿真画面。"""
+        """按机位槽位与可选路况场景（慢车压速/超车开阔/路边牦牛/绝美雪山）生成自驾仿真画面。"""
         w, h = 1280, 720
         img = Image.new("RGB", (w, h), (14, 24, 46))
         draw = ImageDraw.Draw(img)
@@ -189,36 +417,106 @@ class CameraRigService:
                 c = (min(255, int(26 + y * 0.16)), min(255, int(34 + y * 0.18)), min(255, int(72 + y * 0.28)))
                 draw.rectangle([(0, y), (w, y + 4)], fill=c)
             draw.polygon([(0, 470), (190, 140), (460, 320), (760, 120), (1060, 310), (1280, 195), (1280, 470)], fill=(236, 241, 250))
-            # 日照金山金顶高光
             draw.polygon([(190, 140), (315, 232), (160, 245)], fill=(255, 196, 112))
             draw.polygon([(760, 120), (915, 228), (710, 248)], fill=(255, 184, 98))
             draw.rectangle([(0, 470), (w, h)], fill=(34, 46, 56))
         elif slot == "right":
-            # 右副驾窗视角：高原本色草甸、五彩风马经幡与雪山远景
+            # 右副驾窗视角：高原草甸、五彩风马经幡与雪山远景
             for y in range(0, 430, 4):
                 c = (min(255, int(14 + y * 0.11)), min(255, int(42 + y * 0.23)), min(255, int(88 + y * 0.34)))
                 draw.rectangle([(0, y), (w, y + 4)], fill=c)
             draw.polygon([(0, 430), (310, 240), (620, 360), (940, 205), (1280, 380), (1280, 430)], fill=(224, 236, 248))
             draw.rectangle([(0, 430), (w, h)], fill=(54, 62, 48))
-            # 垭口经幡线条
             draw.line([(80, 260), (1180, 370)], fill=(248, 113, 113), width=4)
             draw.line([(80, 290), (1180, 395)], fill=(250, 204, 21), width=4)
             draw.line([(80, 320), (1180, 420)], fill=(56, 189, 248), width=4)
         else:
-            # 正前挡主视角：G318 雪山天路延伸线
+            # 正前挡主视角：公路延伸线 + 可选交通/风景态势
+            sky_boost = 28 if scene_variant in ("clear_open_road", "scenic_golden_peak") else 0
             for y in range(0, 440, 4):
-                c = (min(255, int(18 + y * 0.12)), min(255, int(36 + y * 0.22)), min(255, int(78 + y * 0.32)))
+                c = (
+                    min(255, int(18 + sky_boost + y * 0.13)),
+                    min(255, int(36 + sky_boost // 2 + y * 0.22)),
+                    min(255, int(78 + sky_boost + y * 0.34)),
+                )
                 draw.rectangle([(0, y), (w, y + 4)], fill=c)
-            draw.polygon([(0, 440), (220, 250), (430, 390), (680, 185), (930, 360), (1120, 220), (1280, 390), (1280, 440)], fill=(228, 236, 248))
-            draw.polygon([(680, 185), (795, 275), (650, 290)], fill=(255, 210, 145))
-            draw.rectangle([(0, 440), (w, h)], fill=(42, 48, 58))
-            draw.polygon([(490, 440), (790, 440), (1160, h), (120, h)], fill=(62, 68, 78))
-            draw.line([(640, 445), (640, h)], fill=(235, 190, 65), width=6)
+            draw.polygon(
+                [(0, 440), (220, 250), (430, 390), (680, 165), (930, 360), (1120, 210), (1280, 390), (1280, 440)],
+                fill=(232, 239, 250),
+            )
+            draw.polygon([(680, 165), (810, 272), (645, 290)], fill=(255, 204, 128))
+            draw.rectangle([(0, 440), (w, h)], fill=(44, 54, 48))
+            # 双车道柏油公路
+            draw.polygon([(490, 440), (790, 440), (1180, h), (100, h)], fill=(60, 66, 76))
+            for dash_y in range(455, h, 48):
+                draw.line([(640, dash_y), (640, min(h, dash_y + 26))], fill=(242, 198, 72), width=6)
 
-        stamp = f"G318 [{slot.upper()}] CAM | ALT {int(altitude_m)}m | {lat:.4f}N {lng:.4f}E"
-        draw.rectangle([(28, 28), (740, 82)], fill=(9, 13, 22))
+            if scene_variant == "slow_truck_ahead":
+                # 本车道正前方近距离慢速重型厢式大货车尾部阻挡视线
+                draw.rectangle([(545, 355), (875, 605)], fill=(38, 86, 158), outline=(220, 232, 248), width=4)
+                draw.rectangle([(560, 372), (860, 545)], fill=(52, 108, 186))
+                # 红白反光条与刹车尾灯、轮胎
+                for rx in range(555, 865, 36):
+                    stripe_c = (239, 68, 68) if ((rx // 36) % 2 == 0) else (248, 250, 252)
+                    draw.rectangle([(rx, 558), (rx + 18, 570)], fill=stripe_c)
+                draw.rectangle([(555, 576), (605, 596)], fill=(248, 55, 55))
+                draw.rectangle([(815, 576), (865, 596)], fill=(248, 55, 55))
+                draw.rectangle([(678, 575), (742, 597)], fill=(245, 198, 42))
+                draw.rectangle([(565, 605), (618, 658)], fill=(22, 24, 28))
+                draw.rectangle([(802, 605), (855, 658)], fill=(22, 24, 28))
+                draw.text((625, 452), "HEAVY CARGO TRUCK", fill=(241, 245, 249))
+            elif scene_variant == "clear_open_road":
+                # 超车完成后：本车道正前方视野完全开阔畅通，无任何遮挡车辆，远处阳光大道延伸
+                draw.ellipse([(980, 70), (1090, 180)], fill=(255, 232, 156))
+                draw.line([(120, h), (495, 440)], fill=(226, 232, 240), width=4)
+                draw.line([(1160, h), (785, 440)], fill=(226, 232, 240), width=4)
+            elif scene_variant == "brake_hazard_herd":
+                # 急刹场景：前方公路右侧一群高原黑牦牛靠近车道边缘横穿
+                for bx, by in ((710, 520), (795, 545), (890, 530), (635, 535)):
+                    draw.ellipse([(bx, by), (bx + 74, by + 44)], fill=(28, 25, 24))
+                    draw.ellipse([(bx - 16, by + 6), (bx + 12, by + 30)], fill=(20, 18, 18))
+                    draw.line([(bx + 12, by + 40), (bx + 12, by + 62)], fill=(22, 20, 20), width=5)
+                    draw.line([(bx + 58, by + 40), (bx + 58, by + 62)], fill=(22, 20, 20), width=5)
+                # 路侧黄色注意动物警示牌
+                draw.polygon([(980, 420), (1035, 510), (925, 510)], fill=(250, 204, 21), outline=(20, 20, 20))
+            elif scene_variant == "scenic_golden_peak":
+                # 视觉巡检高趣味度场景：日照金山 + 彩虹弧光 + 湖面倒影
+                draw.arc([(160, 95), (1120, 620)], start=195, end=345, fill=(248, 113, 113), width=6)
+                draw.arc([(170, 105), (1110, 610)], start=195, end=345, fill=(250, 204, 21), width=6)
+                draw.arc([(180, 115), (1100, 600)], start=195, end=345, fill=(56, 189, 248), width=6)
+                draw.polygon([(40, 480), (430, 480), (350, 650), (0, 650)], fill=(38, 138, 198))
+
+        stamp = f"ROADTRIP [{slot.upper()}] CAM | ALT {int(altitude_m)}m | {lat:.4f}N {lng:.4f}E"
+        draw.rectangle([(28, 28), (780, 82)], fill=(9, 13, 22))
         draw.text((44, 46), stamp, fill=(45, 212, 191))
         return img
+
+    async def grab_raw_frame(
+        self,
+        slot: str = "front",
+        lat: float = 30.0,
+        lng: float = 101.8,
+        altitude_m: float = 2500.0,
+        milestone_name: str = "自驾沿线",
+        scene_variant: str = "",
+    ) -> tuple[Image.Image, bool]:
+        """
+        轻量直接读取指定机位当前帧（不清空开口锁帧、不生成手账胶囊）：
+        供后台静默延时拍照归档 (TimelapseArchiver) 与视觉观察哨 (VisionScout) 零开销调用。
+        """
+        target_slot = slot if slot in self.slot_mapping else "front"
+        if not scene_variant and target_slot in self._latest_frames:
+            return (self._latest_frames[target_slot].copy(), target_slot in self._live_uvc_slots)
+        img = await asyncio.to_thread(
+            self._render_slot_mock_view,
+            target_slot,
+            milestone_name,
+            altitude_m,
+            lat,
+            lng,
+            scene_variant,
+        )
+        return (img, False)
 
     async def capture_views(
         self,

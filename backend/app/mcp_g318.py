@@ -120,6 +120,97 @@ def create_g318_mcp_server(orchestrator: Any | None = None) -> MCPServer:
             return {"ok": False, "error": "orchestrator_not_attached"}
         return await orchestrator.handle_cockpit_tool("run_system_preflight_check", {})
 
+    @mcp.tool()
+    async def update_trip_itinerary(
+        mode: str,
+        destination_name: str,
+        waypoints: list[dict[str, Any]],
+        trip_title: str = "",
+        origin_name: str = "",
+        route_summary: str = "",
+    ) -> dict[str, Any]:
+        """动态规划全新自驾路线或在行车途中实时改道、追加后续途经节点。"""
+        if orchestrator is None:
+            return {"ok": False, "error": "orchestrator_not_attached"}
+        return await orchestrator.handle_cockpit_tool(
+            "update_trip_itinerary",
+            {
+                "mode": mode,
+                "destination_name": destination_name,
+                "waypoints": waypoints,
+                "trip_title": trip_title,
+                "origin_name": origin_name,
+                "route_summary": route_summary,
+            },
+        )
+
+    @mcp.tool()
+    async def create_custom_trigger(
+        trigger_kind: str,
+        remind_message: str,
+        delay_minutes: float = 0.0,
+        clock_hhmm: str = "",
+        target_place: str = "",
+        radius_km: float = 15.0,
+        altitude_threshold_m: float = 0.0,
+        altitude_direction: str = "above",
+    ) -> dict[str, Any]:
+        """创建延时、定时、靠近某地或跨越某海拔的条件主动提醒。"""
+        if orchestrator is None:
+            return {"ok": False, "error": "orchestrator_not_attached"}
+        return await orchestrator.handle_cockpit_tool(
+            "create_custom_trigger",
+            {
+                "trigger_kind": trigger_kind,
+                "remind_message": remind_message,
+                "delay_minutes": delay_minutes,
+                "clock_hhmm": clock_hhmm,
+                "target_place": target_place,
+                "radius_km": radius_km,
+                "altitude_threshold_m": altitude_threshold_m,
+                "altitude_direction": altitude_direction,
+            },
+        )
+
+    @mcp.tool()
+    async def recall_timeline_moment(query_or_time: str, trip_day: int | None = None) -> dict[str, Any]:
+        """按时刻或关键词从每日事件时间轴精确回溯原始对话与存档照片。"""
+        if orchestrator is None:
+            return {"ok": False, "error": "orchestrator_not_attached"}
+        return await orchestrator.handle_cockpit_tool(
+            "recall_timeline_moment",
+            {"query_or_time": query_or_time, "trip_day": trip_day},
+        )
+
+    @mcp.tool()
+    async def record_expense_or_energy(
+        category: str,
+        title: str,
+        amount_cny: float = 0.0,
+        note: str = "",
+        remaining_range_km: float = 0.0,
+    ) -> dict[str, Any]:
+        """记录旅途开销账目（油电补能/路桥停车/餐饮美食/酒店住宿/门票娱乐/其他）及可选的车辆表显剩余续航公里数。"""
+        if orchestrator is None:
+            return {"ok": False, "error": "orchestrator_not_attached"}
+        return await orchestrator.handle_cockpit_tool(
+            "record_expense_or_energy",
+            {
+                "category": category,
+                "amount_cny": amount_cny,
+                "title": title,
+                "note": note,
+                "remaining_range_km": remaining_range_km,
+            },
+        )
+
+    @mcp.tool()
+    async def query_expense_ledger() -> dict[str, Any]:
+        """查询当前旅程累计总花费、分类开销占比及车辆实时剩余续航防抛锚评估。"""
+        if orchestrator is None:
+            return {"ok": False, "error": "orchestrator_not_attached"}
+        return await orchestrator.handle_cockpit_tool("query_expense_ledger", {})
+
     return mcp
 
 

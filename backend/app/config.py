@@ -60,6 +60,9 @@ class Settings(BaseSettings):
     ollama_text_model: str = ""  # 旧变量名兼容别名
     ollama_vision_model: str = ""  # 旧变量名兼容别名
     sherpa_asr_model_dir: str = str(ROOT_DIR / "data" / "models" / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue")
+    sherpa_kws_model_dir: str = str(
+        ROOT_DIR / "data" / "models" / "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
+    )
     sherpa_tts_model_dir: str = str(ROOT_DIR / "data" / "models" / "kokoro-multi-lang-v1_0")
     silero_vad_model_path: str = str(ROOT_DIR / "data" / "models" / "silero_vad.onnx")
     ten_vad_model_path: str = str(ROOT_DIR / "data" / "models" / "ten-vad.onnx")
@@ -101,6 +104,7 @@ class Settings(BaseSettings):
         if not self.ollama_vision_model:
             self.ollama_vision_model = self.ollama_model
         self.sherpa_asr_model_dir = self._resolve_root_path(self.sherpa_asr_model_dir)
+        self.sherpa_kws_model_dir = self._resolve_root_path(self.sherpa_kws_model_dir)
         self.sherpa_tts_model_dir = self._resolve_root_path(self.sherpa_tts_model_dir)
         self.silero_vad_model_path = self._resolve_root_path(self.silero_vad_model_path)
         self.ten_vad_model_path = self._resolve_root_path(self.ten_vad_model_path)
@@ -110,6 +114,18 @@ class Settings(BaseSettings):
     @property
     def voiceprint_path(self) -> Path:
         return self.trips_dir / "driver_voiceprint.json"
+
+    @property
+    def wakeword_config_path(self) -> Path:
+        return self.trips_dir / "wakeword_config.json"
+
+    @property
+    def tts_lexicon_path(self) -> Path:
+        return self.trips_dir / "tts_pronunciation_lexicon.json"
+
+    @property
+    def asr_vocab_path(self) -> Path:
+        return self.trips_dir / "asr_vocabulary.json"
 
     @property
     def db_path(self) -> Path:

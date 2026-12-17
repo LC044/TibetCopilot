@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import AvatarStage from './components/AvatarStage.vue'
+import HudIcon from './components/HudIcon.vue'
+import JourneyDashboard from './components/JourneyDashboard.vue'
 import PreflightDrawer from './components/PreflightDrawer.vue'
 import TelemetryHud from './components/TelemetryHud.vue'
 import RoadbookCard from './components/RoadbookCard.vue'
@@ -31,6 +33,7 @@ const {
   telemetry,
   preflight,
   voiceprint,
+  wakeword,
   blackboard,
   climb30m,
   routeContext,
@@ -40,6 +43,10 @@ const {
   capsules,
   chronicles,
   companionMemories,
+  timelineEvents,
+  customTriggers,
+  tripProfile,
+  rangeStatus,
   ensureAudioContext,
   setAudioDucked,
   notifySpeechOnset,
@@ -51,45 +58,85 @@ const {
 useWakeLock()
 const { tabletGpsActive, tabletGpsNote, toggleTabletGps } = useTabletGps()
 const showPreflightDrawer = ref(false)
+const drawerInitialTab = ref<'trip' | 'vocab' | 'models' | 'preflight'>('trip')
+const showFullDashboard = ref(false)
 
-// 将网络档位与GPS状态合并为单个清爽胶囊，点击可一键开关平板本机GPS
+watch(
+  () => tripProfile.trip_title,
+  (t) => {
+    if (typeof document !== 'undefined' && t) {
+      document.title = `小豆 · ${t}`
+    }
+  },
+  { immediate: true },
+)
+
+function openSettingsDrawer(tab: 'trip' | 'vocab' | 'models' | 'preflight') {
+  if (showPreflightDrawer.value && drawerInitialTab.value === tab) {
+    showPreflightDrawer.value = false
+    return
+  }
+  drawerInitialTab.value = tab
+  showPreflightDrawer.value = true
+}
+
+// 将网络档位与GPS状态合并为单个极简胶囊（详细精度放在悬停提示，拒绝顶栏换行）
 const unifiedLinkBadge = computed(() => {
   if (!connected.value) {
-    return { text: '重连主机中...', cls: 'warn' }
+    return { text: '重连中…', detail: '正在重连车载主机', cls: 'warn', icon: 'alert' as const }
   }
   const netStr =
-    networkTier.value === 'L1' ? 'L1在线' : networkTier.value === 'L2' ? 'L2弱网' : 'L3离线'
+    networkTier.value === 'L1' ? 'L1' : networkTier.value === 'L2' ? 'L2弱网' : 'L3离线'
 
   if (tabletGpsActive.value) {
+    const raw = tabletGpsNote.value || ''
+    const isLocked = raw.startsWith('真GPS')
     return {
-      text: `${netStr} · 📍 ${tabletGpsNote.value || '本机GPS采集中'}`,
+      text: isLocked ? `${netStr} · GPS` : `${netStr} · 搜星中`,
+      detail: raw || '本机北斗/GPS采集中',
       cls: 'live',
+      icon: 'satellite' as const,
     }
   }
   if (telemetry.gps_source === 'phone_push') {
     const stale = telemetry.phone_push_age_sec > 60
     return {
-      text: stale ? `${netStr} · GPS断流` : `${netStr} · 📍 真GPS在线`,
+      text: stale ? `${netStr} · GPS断流` : `${netStr} · GPS`,
+      detail: stale ? '外部GPS超过60秒未更新' : '手机/平板真GPS在线',
       cls: stale ? 'warn' : 'live',
+      icon: stale ? ('alert' as const) : ('satellite' as const),
     }
   }
   if (telemetry.gps_source === 'usb_serial') {
-    return { text: `${netStr} · 📡 北斗在线`, cls: 'live' }
+    return {
+      text: `${netStr} · 北斗`,
+      detail: 'USB串口北斗在线',
+      cls: 'live',
+      icon: 'satellite' as const,
+    }
   }
+  const errHint = tabletGpsNote.value && !tabletGpsNote.value.startsWith('已关闭')
   return {
-    text: `${netStr} · ${tabletGpsNote.value || '仿真定位 (点此开本机GPS)'}`,
+    text: errHint ? `${netStr} · 提示` : `${netStr} · 仿真`,
+    detail: tabletGpsNote.value || '当前为仿真定位，点击开启本机GPS',
     cls: 'sim',
+    icon: 'compass' as const,
   }
 })
 
 const preflightBadge = computed(() => {
   const pf = preflight.value
-  if (!pf) return { text: '⚙️ 设置 · 自检', cls: 'pending' }
+  if (!pf) return { hasGap: false, title: '旅程规划、模型路由与发车自检', cls: 'pending' }
   if (pf.all_ready) {
-    return { text: `⚙️ 设置 · 自检 ${pf.ready_count}/${pf.total_count}`, cls: 'ready' }
+    return {
+      hasGap: false,
+      title: `系统自检全绿 (${pf.ready_count}/${pf.total_count})`,
+      cls: 'ready',
+    }
   }
   return {
-    text: `⚙️ 设置 · 自检 ${pf.ready_count}/${pf.total_count}`,
+    hasGap: true,
+    title: `自检有待配项 (${pf.ready_count}/${pf.total_count})，点击查看`,
     cls: 'gaps',
   }
 })
@@ -106,7 +153,14 @@ async function toggleQuiet() {
 </script>
 
 <template>
-  <main class="cockpit-grid" @pointerdown="ensureAudioContext">
+  <!-- 独立全屏《全景旅途数据与足迹看板》界面 -->
+  <JourneyDashboard
+    v-if="showFullDashboard"
+    @close="showFullDashboard = false"
+    @trip-switched="refreshMemoryOverview"
+  />
+
+  <main v-else class="cockpit-grid" @pointerdown="ensureAudioContext">
     <!-- 左屏 44%: 纯净数字人舞台 + 底部语音对讲坞 (支持独立滚动，绝不裁切) -->
     <AvatarStage
       :avatar-model-id="avatarModelId"
@@ -127,55 +181,87 @@ async function toggleQuiet() {
       :user-transcript="userTranscript"
       :recall-badge="recallBadge"
       :voiceprint="voiceprint"
+      :wakeword="wakeword"
       @speech-onset="notifySpeechOnset"
       @soft-duck="setAudioDucked"
       @send="(txt, photo, slots) => sendUserText(txt, photo, slots)"
       @interrupt="sendInterrupt"
+      @open-vocab="openSettingsDrawer('vocab')"
     />
 
     <!-- 右屏 56%: 极简三卡片领航仪表 (海拔车速 / 前方路书 / 旅途手账) -->
     <section class="hud-pane">
       <header class="top-bar">
         <div class="status-left">
-          <span class="day-pill">Day {{ blackboard.trip_day }}</span>
+          <button
+            class="day-pill clickable"
+            title="点击切换旅程档案、导入攻略或正式发车初始化"
+            @click="openSettingsDrawer('trip')"
+          >
+            <HudIcon name="waypoint" :size="14" />
+            <span>D{{ blackboard.trip_day }} · {{ tripProfile.origin_name }} → {{ tripProfile.destination_name }}</span>
+          </button>
           <button
             class="link-pill"
             :class="unifiedLinkBadge.cls"
-            title="点击开启或关闭平板本机北斗/GPS直采"
+            :title="unifiedLinkBadge.detail"
             @click="toggleTabletGps"
           >
-            {{ unifiedLinkBadge.text }}
+            <HudIcon :name="unifiedLinkBadge.icon" :size="14" />
+            <span>{{ unifiedLinkBadge.text }}</span>
           </button>
           <span v-if="blackboard.cognitive_load === 'high'" class="hazard-pill">
-            ⚠️ 急弯高负荷 · 闲聊已抑制
+            <HudIcon name="alert" :size="13" />
+            <span>弯道静默</span>
           </span>
         </div>
 
         <div class="status-right">
           <button v-if="copilotStatus === 'speaking'" class="ctrl-btn danger" @click="sendInterrupt">
-            打断
+            <HudIcon name="stop" :size="14" />
+            <span>打断</span>
           </button>
-          <button class="ctrl-btn" :class="{ active: quietRemainingMin > 0 }" @click="toggleQuiet">
-            {{ quietRemainingMin > 0 ? `静音(${quietRemainingMin}m)` : '静音' }}
+          <button
+            class="ctrl-btn dash-btn"
+            title="打开全屏旅途足迹、海拔剖面、事件检索与延时摄影看板"
+            @click="showFullDashboard = true"
+          >
+            <HudIcon name="dashboard" :size="14" />
+            <span>看板</span>
+          </button>
+          <button
+            class="ctrl-btn"
+            :class="{ active: quietRemainingMin > 0 }"
+            title="开启或关闭30分钟免打扰静音"
+            @click="toggleQuiet"
+          >
+            <HudIcon :name="quietRemainingMin > 0 ? 'volume-x' : 'volume'" :size="14" />
+            <span>{{ quietRemainingMin > 0 ? `${quietRemainingMin}m` : '静音' }}</span>
           </button>
           <button
             class="ctrl-btn"
             :class="preflightBadge.cls"
-            title="分任务大模型路由省钱设置、8大模块发车自检与手机GPS直推地址"
+            :title="preflightBadge.title"
             @click="showPreflightDrawer = !showPreflightDrawer"
           >
-            {{ preflightBadge.text }}
+            <HudIcon name="settings" :size="14" />
+            <span>设置</span>
+            <i v-if="preflightBadge.hasGap" class="gap-dot"></i>
           </button>
         </div>
       </header>
 
       <PreflightDrawer
         v-if="showPreflightDrawer"
+        :key="drawerInitialTab"
         :report="preflight"
         :gps-source="telemetry.gps_source"
+        :initial-tab="drawerInitialTab"
         @close="showPreflightDrawer = false"
+        @trip-updated="refreshMemoryOverview"
       />
 
+      <!-- 极简三卡片领航仪表 -->
       <div class="cards-stack">
         <TelemetryHud
           :altitude-m="telemetry.altitude_m"
@@ -183,6 +269,8 @@ async function toggleQuiet() {
           :speed-kmh="telemetry.speed_kmh"
           :driving-min="telemetry.continuous_driving_min"
           :dist-to-lhasa-km="routeContext.dist_to_lhasa_km"
+          :destination-name="tripProfile.destination_name"
+          :range-status="rangeStatus"
           :history="altitudeHistory"
         />
 
@@ -190,8 +278,13 @@ async function toggleQuiet() {
           :section-name="routeContext.current_section"
           :ahead="routeContext.ahead"
           :nearest-gas="routeContext.nearest_gas"
+          :nearest-charger="routeContext.nearest_charger"
           :nearest-hospital="routeContext.nearest_hospital"
           :weather-brief="blackboard.prefetched_brief"
+          :off-route="routeContext.off_route"
+          :off-route-hint="routeContext.off_route_hint"
+          :no-photo-zone="routeContext.no_photo_zone"
+          :daylight-window="routeContext.daylight_window"
         />
 
         <WindowSnap
@@ -200,6 +293,8 @@ async function toggleQuiet() {
           :capsules="capsules"
           :chronicles="chronicles"
           :companion-memories="companionMemories"
+          :timeline-events="timelineEvents"
+          :custom-triggers="customTriggers"
           :scenarios="scenarios"
           :current-scenario="telemetry.scenario_name"
           :forced-tier="telemetry.forced_network_tier"
@@ -228,8 +323,8 @@ async function toggleQuiet() {
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  padding: 12px 16px;
-  gap: 10px;
+  padding: 14px 18px;
+  gap: 12px;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
 }
@@ -237,9 +332,9 @@ async function toggleQuiet() {
 .cards-stack {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   flex: 1;
-  justify-content: space-between;
+  min-height: 0;
 }
 
 .top-bar {
@@ -248,40 +343,64 @@ async function toggleQuiet() {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+  flex-wrap: nowrap;
 }
 
 .status-left {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
 }
 
 .status-right {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   flex-shrink: 0;
   flex-wrap: nowrap;
 }
 
 .day-pill {
-  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
   font-weight: 800;
-  padding: 5px 10px;
+  height: 36px;
+  padding: 0 13px;
   border-radius: 99px;
-  background: rgba(251, 191, 36, 0.16);
+  background: rgba(251, 191, 36, 0.14);
   color: #fde68a;
-  border: 1px solid rgba(251, 191, 36, 0.36);
+  border: 1px solid rgba(251, 191, 36, 0.34);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.day-pill.clickable {
+  cursor: pointer;
+}
+
+.day-pill.clickable:hover {
+  border-color: #fbbf24;
+  background: rgba(251, 191, 36, 0.25);
 }
 
 .link-pill {
-  font-size: 12px;
-  font-weight: 600;
-  padding: 5px 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+  height: 36px;
+  padding: 0 13px;
   border-radius: 99px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all 0.15s ease;
   background: var(--bg-panel);
   color: #cbd5e1;
@@ -301,9 +420,13 @@ async function toggleQuiet() {
 }
 
 .hazard-pill {
-  font-size: 11.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
   font-weight: 700;
-  padding: 4px 10px;
+  height: 34px;
+  padding: 0 11px;
   border-radius: 99px;
   background: rgba(248, 113, 113, 0.2);
   color: #fecaca;
@@ -311,16 +434,27 @@ async function toggleQuiet() {
 }
 
 .ctrl-btn {
-  height: 34px;
-  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  padding: 0 13px;
   border-radius: 99px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-panel-elevated);
   color: #cbd5e1;
-  font-weight: 600;
-  font-size: 12px;
+  font-weight: 700;
+  font-size: 13px;
   cursor: pointer;
   white-space: nowrap;
+}
+
+.gap-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fbbf24;
+  box-shadow: 0 0 6px rgba(251, 191, 36, 0.8);
 }
 
 .ctrl-btn.active {
@@ -337,6 +471,17 @@ async function toggleQuiet() {
 .ctrl-btn.gaps {
   border-color: rgba(251, 191, 36, 0.38);
   color: #fde68a;
+}
+
+.ctrl-btn.dash-btn {
+  background: rgba(45, 212, 191, 0.16);
+  border-color: rgba(45, 212, 191, 0.48);
+  color: #99f6e4;
+}
+
+.ctrl-btn.dash-btn:hover {
+  background: rgba(45, 212, 191, 0.28);
+  color: #ffffff;
 }
 
 .ctrl-btn.danger {

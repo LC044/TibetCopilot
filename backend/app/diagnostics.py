@@ -153,15 +153,17 @@ def build_preflight_report(orchestrator: Any, port: int = 8000) -> dict[str, Any
             }
         )
 
-    # 3. 本地神经网络语音识别与毫秒级打断 (SenseVoice + Silero-VAD)
+    # 3. 本地神经网络语音识别、离线唤醒与毫秒级打断 (SenseVoice + Silero-VAD + Zipformer KWS)
     if asr.sherpa_ready and asr.silero_vad_ready:
+        prec = str(getattr(asr, "asr_precision", "int8")).upper()
+        kws_note = " + Zipformer语音唤醒就绪" if getattr(asr, "kws_ready", False) else ""
         items.append(
             {
                 "id": "local_asr_vad",
-                "name": "离线语音识别 & 打断",
+                "name": "离线语音识别 & 唤醒",
                 "status": "ready",
-                "badge": "SenseVoice + SileroVAD",
-                "detail": "100% 本地抗风噪识别与 >250ms 开口毫秒级打断就绪",
+                "badge": f"SenseVoice-{prec} + KWS" if getattr(asr, "kws_ready", False) else f"SenseVoice-{prec}",
+                "detail": f"100% 本地全精度识别({prec}){kws_note}与 >250ms 开口毫秒级打断就绪",
                 "fix_hint": "",
                 "short_gap": "",
             }
@@ -206,8 +208,20 @@ def build_preflight_report(orchestrator: Any, port: int = 8000) -> dict[str, Any
             }
         )
 
-    # 5. 无人区离线拟真语音合成 (Kokoro v1.0)
-    if tts.sherpa_tts_ready and getattr(tts, "_is_kokoro", False):
+    # 5. 无人区离线拟真语音合成 (CosyVoice2-0.5B GPU / Kokoro v1.0)
+    if getattr(tts, "cosyvoice_ready", False):
+        items.append(
+            {
+                "id": "offline_tts",
+                "name": "无人区离线语音",
+                "status": "ready",
+                "badge": "CosyVoice2-0.5B (GPU)",
+                "detail": "本机显卡 FP16 超拟真呼吸感多音色大模型在线（Kokoro v1.0 双重热备）",
+                "fix_hint": "",
+                "short_gap": "",
+            }
+        )
+    elif tts.sherpa_tts_ready and getattr(tts, "_is_kokoro", False):
         items.append(
             {
                 "id": "offline_tts",

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import HudIcon, { stripEmoji } from './HudIcon.vue'
 import Live2dAvatarCanvas, {
   AVATAR_PRESETS,
   type AvatarModelId,
@@ -8,7 +9,7 @@ import Live2dAvatarCanvas, {
 } from './Live2dAvatarCanvas.vue'
 import MossCoreStage from './MossCoreStage.vue'
 import type { MouthVowels, PersonalityId, RecallBadgeItem } from '../composables/useCopilotWs'
-import { useHandsFreeVad, type VoiceprintInfo } from '../composables/useHandsFreeVad'
+import { useHandsFreeVad, type VoiceprintInfo, type WakewordInfo } from '../composables/useHandsFreeVad'
 
 type VoicePresetId = VoiceChoiceId
 
@@ -31,6 +32,7 @@ const props = defineProps<{
   userTranscript: string
   recallBadge: RecallBadgeItem | null
   voiceprint?: VoiceprintInfo
+  wakeword?: WakewordInfo
 }>()
 
 const emit = defineEmits<{
@@ -38,6 +40,7 @@ const emit = defineEmits<{
   (e: 'interrupt'): void
   (e: 'speechOnset'): void
   (e: 'softDuck', ducked: boolean): void
+  (e: 'openVocab'): void
 }>()
 
 const VALID_IDS = AVATAR_PRESETS.map((p) => p.id)
@@ -49,8 +52,9 @@ const activeAvatarId = ref<AvatarModelId>(
   VALID_IDS.includes(rawSaved as AvatarModelId) ? (rawSaved as AvatarModelId) : 'hiyori',
 )
 
-// 统一收敛为单一清爽的「形象与声音」抽屉 + 可选「快捷指令」微菜单，彻底告别满屏按钮
+// 统一收敛为清爽三标签「角色·声线·收音」抽屉 + 可选「快捷指令」微菜单
 const activePopover = ref<'none' | 'studio' | 'prompts'>('none')
+const studioTab = ref<'avatar' | 'voice' | 'audio'>('avatar')
 const drawerFilter = ref<'all' | 'male' | 'female' | 'special'>('all')
 
 const filteredPresets = computed(() => {
@@ -63,7 +67,7 @@ const PERSONALITY_ORDER: Array<{ id: PersonalityId; short: string }> = [
   { id: 'gentle_healing', short: '温柔治愈' },
   { id: 'witty_roast', short: '搞笑损友' },
   { id: 'calm_veteran', short: '沉稳博学' },
-  { id: 'moss_scifi', short: '🔴 MOSS科幻' },
+  { id: 'moss_scifi', short: 'MOSS 科幻' },
 ]
 
 const VOICE_ORDER: Array<{ id: VoicePresetId; short: string }> = [
@@ -72,7 +76,7 @@ const VOICE_ORDER: Array<{ id: VoicePresetId; short: string }> = [
   { id: 'xiaoni', short: '陕味晓妮(女)' },
   { id: 'yunxi', short: '阳光云希(男)' },
   { id: 'yunjian', short: '沉稳云健(男)' },
-  { id: 'moss', short: '🔴 MOSS科幻' },
+  { id: 'moss', short: 'MOSS 科幻' },
 ]
 
 const localVoiceId = ref<VoicePresetId>(props.voicePreset || 'xiaoyi')
@@ -116,6 +120,15 @@ watch(
 
 const live2dStageRef = ref<InstanceType<typeof Live2dAvatarCanvas> | null>(null)
 const customInput = ref('')
+const showTextBar = ref(false)
+const subtitleCollapsed = ref(false)
+
+watch(
+  () => [props.subtitle, props.userTranscript],
+  () => {
+    subtitleCollapsed.value = false
+  },
+)
 
 const {
   handsFreeActive,
@@ -139,6 +152,7 @@ const {
   isAiSpeaking: () => Boolean(props.aiSpeakingOrTail || props.status === 'speaking'),
   isAiThinking: () => props.status === 'thinking',
   isVoiceprintLockActive: () => Boolean(props.voiceprint?.enrolled && props.voiceprint?.enabled),
+  isWakewordStandby: () => Boolean(props.wakeword?.enabled && !props.wakeword?.is_awake),
   onFallbackDemo: () => {
     emit('speechOnset')
     emit('send', '拍一下左边雪山，记一句：今天折多山这日照金山太绝了！', true, ['left'])
@@ -161,6 +175,132 @@ async function resetVoiceprint() {
     await fetch('/api/audio/voiceprint', { method: 'DELETE' })
   } catch {}
 }
+
+const customWakeInput = ref(
+  (props.wakeword?.custom_keywords && props.wakeword.custom_keywords.join('，')) || '小爱同学，小豆同学',
+)
+const wakeSaveNote = ref('')
+let wakeNoteTimer = 0
+
+watch(
+  () => props.wakeword?.custom_keywords,
+  (kws) => {
+    if (Array.isArray(kws) && document.activeElement?.id !== 'custom-wake-input') {
+      customWakeInput.value = kws.join('，')
+    }
+  },
+)
+
+function showWakeNote(msg: string) {
+  wakeSaveNote.value = msg
+  if (wakeNoteTimer) clearTimeout(wakeNoteTimer)
+  wakeNoteTimer = window.setTimeout(() => {
+    wakeSaveNote.value = ''
+  }, 3200)
+}
+
+async function updateWakewordConfig(patch: Record<string, any>) {
+  try {
+    const res = await fetch('/api/audio/wakeword', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    })
+    const data = await res.json()
+    if (data?.wakeword?.invalid_keywords?.length > 0) {
+      showWakeNote(`未收录词条已跳过: ${data.wakeword.invalid_keywords.join(', ')}`)
+    } else if (patch.custom_keywords !== undefined) {
+      showWakeNote('离线唤醒词图已热更新生效')
+    }
+    if (patch.enabled === true && !handsFreeActive.value) {
+      await toggleHandsFree()
+    }
+  } catch {}
+}
+
+async function toggleWakewordModeQuick() {
+  const nextEnabled = !Boolean(props.wakeword?.enabled)
+  await updateWakewordConfig({ enabled: nextEnabled })
+}
+
+async function saveCustomWakewords() {
+  await updateWakewordConfig({ custom_keywords: customWakeInput.value })
+}
+
+const lexiconSrcInput = ref('')
+const lexiconDstInput = ref('')
+const lexiconCustomEntries = ref<Record<string, string>>({})
+const lexiconTotalCount = ref(75)
+const lexiconNote = ref('')
+let lexiconNoteTimer = 0
+
+function showLexiconNote(msg: string) {
+  lexiconNote.value = msg
+  if (lexiconNoteTimer) clearTimeout(lexiconNoteTimer)
+  lexiconNoteTimer = window.setTimeout(() => {
+    lexiconNote.value = ''
+  }, 3000)
+}
+
+async function fetchTtsLexicon() {
+  try {
+    const res = await fetch('/api/tts/lexicon')
+    if (!res.ok) return
+    const data = await res.json()
+    if (data?.ok) {
+      lexiconCustomEntries.value = data.custom_entries || {}
+      lexiconTotalCount.value = data.total_active_count || 75
+    }
+  } catch {}
+}
+
+async function saveLexiconEntry(preview = true) {
+  const src = lexiconSrcInput.value.trim()
+  const dst = lexiconDstInput.value.trim()
+  if (!src || !dst) {
+    showLexiconNote('请填写原词与对应的同音读法')
+    return
+  }
+  try {
+    const res = await fetch('/api/tts/lexicon', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        entries: { [src]: dst },
+        preview,
+        preview_text: `词库已生效：${src}。`,
+      }),
+    })
+    const data = await res.json()
+    if (data?.ok) {
+      lexiconCustomEntries.value = data.custom_entries || {}
+      lexiconTotalCount.value = data.total_active_count || lexiconTotalCount.value
+      lexiconSrcInput.value = ''
+      lexiconDstInput.value = ''
+      showLexiconNote(`已保存「${src} ➔ ${dst}」，仅改读音不改字幕`)
+    }
+  } catch {}
+}
+
+async function removeLexiconEntry(word: string) {
+  try {
+    const res = await fetch(`/api/tts/lexicon?word=${encodeURIComponent(word)}`, { method: 'DELETE' })
+    const data = await res.json()
+    if (data?.ok) {
+      lexiconCustomEntries.value = data.custom_entries || {}
+      lexiconTotalCount.value = data.total_active_count || lexiconTotalCount.value
+    }
+  } catch {}
+}
+
+watch(
+  () => activePopover.value,
+  (val) => {
+    if (val === 'studio') {
+      void fetchTtsLexicon()
+    }
+  },
+)
 
 const currentPreset = computed<AvatarPreset>(
   () => AVATAR_PRESETS.find((p) => p.id === activeAvatarId.value) || AVATAR_PRESETS[0],
@@ -200,19 +340,32 @@ const currentPersonalityMeta = computed(
 )
 
 const statusLabel = computed(() => {
-  if (manualRecording.value) return '收音中 · 说完自动发送'
+  if (manualRecording.value) return '收音中…'
   if (micStatusNote.value) return micStatusNote.value
-  if (isUserSpeaking.value) return '正在倾听...'
-  if (handsFreeActive.value && props.status === 'idle') return '免提在线 · 开口即聊'
+  if (isUserSpeaking.value) {
+    if (props.wakeword?.enabled && !props.wakeword?.is_awake) {
+      return '听唤醒词…'
+    }
+    return '正在倾听…'
+  }
+  if (handsFreeActive.value && props.status === 'idle') {
+    if (props.wakeword?.enabled) {
+      if (props.wakeword.is_awake) {
+        return `已唤醒 ${Math.max(1, Math.ceil(props.wakeword.awake_remaining_sec))}s`
+      }
+      return `喊「${props.wakeword.primary_keyword || '小豆小豆'}」`
+    }
+    return '开口即聊'
+  }
   switch (props.status) {
     case 'listening':
-      return '正在倾听...'
+      return '正在倾听…'
     case 'thinking':
-      return isMossVisualOrVoice.value ? '550W 推演中...' : '思考中...'
+      return isMossVisualOrVoice.value ? '550W 推演中…' : '思考中…'
     case 'speaking':
-      return '播报中 · 开口或轻触可打断'
+      return '播报中·轻触打断'
     default:
-      return `${currentVoiceMeta.value.short} · ${currentPersonalityMeta.value.short}`
+      return currentPersonalityMeta.value.short
   }
 })
 
@@ -303,7 +456,7 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
 
 <template>
   <section class="avatar-pane" :class="{ 'moss-theme': isMossVisualOrVoice }">
-    <!-- 极简一行顶栏：左侧角色与状态，右侧唯一『形象与声音』入口 -->
+    <!-- 极简一行顶栏：左侧角色名与短状态胶囊，右侧唯一『角色·声音』入口 -->
     <header class="avatar-header">
       <div class="persona-info">
         <span
@@ -311,10 +464,8 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
           :class="{ live: handsFreeActive || effectiveStatus === 'speaking' }"
           :style="{ background: auraColor, boxShadow: `0 0 10px ${auraColor}` }"
         ></span>
-        <div class="persona-titles">
-          <span class="persona-name">{{ currentPreset.icon }} {{ currentPreset.name }}</span>
-          <span class="status-sub">{{ statusLabel }}</span>
-        </div>
+        <span class="persona-name">{{ currentPreset.name.split(' ')[0] }}</span>
+        <span class="status-pill">{{ stripEmoji(statusLabel) }}</span>
       </div>
 
       <button
@@ -322,24 +473,57 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
         :class="{ active: activePopover === 'studio', moss: isMossVisualOrVoice }"
         @click.stop="activePopover = activePopover === 'studio' ? 'none' : 'studio'"
       >
-        {{ activePopover === 'studio' ? '收起设置 ✕' : '🎭 形象与声音' }}
+        <HudIcon :name="activePopover === 'studio' ? 'close' : 'sliders'" :size="14" />
+        <span>{{ activePopover === 'studio' ? '收起' : '角色·声音' }}</span>
       </button>
     </header>
 
     <!-- 纯净大视野角色舞台（无悬浮杂物遮挡角色头部） -->
     <div class="character-stage">
-      <!-- 统一可滚动的「形象 · 音色 · 性格」设置抽屉 -->
+      <!-- 规整三标签「副驾形象 / 声线与性格 / 收音与唤醒」设置面板 -->
       <div v-if="activePopover === 'studio'" class="studio-drawer" @click.stop>
-        <div class="studio-section">
+        <nav class="studio-tabs">
+          <button
+            type="button"
+            class="st-tab"
+            :class="{ active: studioTab === 'avatar' }"
+            @click="studioTab = 'avatar'"
+          >
+            <HudIcon name="user" :size="14" />
+            <span>副驾形象</span>
+          </button>
+          <button
+            type="button"
+            class="st-tab"
+            :class="{ active: studioTab === 'voice' }"
+            @click="studioTab = 'voice'"
+          >
+            <HudIcon name="volume" :size="14" />
+            <span>声线与性格</span>
+          </button>
+          <button
+            type="button"
+            class="st-tab"
+            :class="{ active: studioTab === 'audio' }"
+            @click="studioTab = 'audio'"
+          >
+            <HudIcon name="mic" :size="14" />
+            <span>收音与唤醒</span>
+          </button>
+        </nav>
+
+        <!-- 分页 1: 副驾形象选择 -->
+        <div v-if="studioTab === 'avatar'" class="studio-body">
           <div class="sec-head">
-            <span>1. 选择副驾形象 (11款离线内置)</span>
+            <span class="sec-label">内置离线模型（共 11 款）</span>
             <div class="filter-tabs">
               <button class="ftab" :class="{ active: drawerFilter === 'all' }" @click="drawerFilter = 'all'">全部</button>
-              <button class="ftab" :class="{ active: drawerFilter === 'female' }" @click="drawerFilter = 'female'">女生(5)</button>
-              <button class="ftab" :class="{ active: drawerFilter === 'male' }" @click="drawerFilter = 'male'">男生(4)</button>
-              <button class="ftab" :class="{ active: drawerFilter === 'special' }" @click="drawerFilter = 'special'">科幻/萌宠</button>
+              <button class="ftab" :class="{ active: drawerFilter === 'female' }" @click="drawerFilter = 'female'">女生</button>
+              <button class="ftab" :class="{ active: drawerFilter === 'male' }" @click="drawerFilter = 'male'">男生</button>
+              <button class="ftab" :class="{ active: drawerFilter === 'special' }" @click="drawerFilter = 'special'">科幻·萌宠</button>
             </div>
           </div>
+
           <div class="model-grid">
             <button
               v-for="item in filteredPresets"
@@ -352,7 +536,7 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
               @click="selectAvatarModel(item)"
             >
               <div class="card-top">
-                <span>{{ item.icon }}</span>
+                <HudIcon :name="item.id === 'moss_core' ? 'eye' : 'user'" :size="13" />
                 <span class="card-title">{{ item.name }}</span>
                 <span class="card-tag">{{ item.badge }}</span>
               </div>
@@ -361,57 +545,72 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
           </div>
         </div>
 
-        <div class="studio-section">
-          <div class="sec-label">2. 语音声线 (也可直接对AI说“换成温柔女声/陕西话/MOSS”)</div>
-          <div class="option-pills">
-            <button
-              v-for="v in VOICE_ORDER"
-              :key="v.id"
-              class="opt-pill"
-              :class="{ active: localVoiceId === v.id, moss: v.id === 'moss' && localVoiceId === 'moss' }"
-              @click="setBackendVoice(v.id, true)"
-            >
-              {{ v.short }}
-            </button>
+        <!-- 分页 2: 声线与性格 -->
+        <div v-else-if="studioTab === 'voice'" class="studio-body">
+          <div class="vp-box">
+            <div class="sec-label">播报语音声线</div>
+            <div class="two-col-pills">
+              <button
+                v-for="v in VOICE_ORDER"
+                :key="v.id"
+                class="opt-pill"
+                :class="{ active: localVoiceId === v.id, moss: v.id === 'moss' && localVoiceId === 'moss' }"
+                @click="setBackendVoice(v.id, true)"
+              >
+                {{ v.short }}
+              </button>
+            </div>
           </div>
-        </div>
 
-        <div class="studio-section">
-          <div class="sec-label">3. 聊天性格 & 高危路段 MOSS 接管</div>
-          <div class="option-pills">
+          <div class="vp-box">
+            <div class="sec-label">对话性格风格</div>
+            <div class="two-col-pills">
+              <button
+                v-for="p in PERSONALITY_ORDER"
+                :key="p.id"
+                class="opt-pill"
+                :class="{ active: localPersonalityId === p.id }"
+                @click="selectPersonality(p.id)"
+              >
+                {{ p.short }}
+              </button>
+            </div>
+          </div>
+
+          <div class="vp-box row-between">
+            <div class="vp-status">
+              <span class="vp-badge">高危险段自动切换 MOSS 领航</span>
+              <span class="vp-desc">进入暗冰垭口或高负荷弯道时自动切为冷静科幻提示音</span>
+            </div>
             <button
-              v-for="p in PERSONALITY_ORDER"
-              :key="p.id"
-              class="opt-pill"
-              :class="{ active: localPersonalityId === p.id }"
-              @click="selectPersonality(p.id)"
-            >
-              {{ p.short }}
-            </button>
-            <button
-              class="opt-pill"
-              :class="{ active: localAutoMoss, moss: localAutoMoss }"
+              type="button"
+              class="mini-switch"
+              :class="{ on: localAutoMoss }"
               @click="toggleAutoMossHazard"
             >
-              ⚡ 险段自动切MOSS: {{ localAutoMoss ? '已开启' : '关闭' }}
+              <span class="mini-switch-knob"></span>
             </button>
           </div>
         </div>
 
-        <div class="studio-section">
-          <div class="sec-head">
-            <span>4. 车内抗噪 · 麦克风切换 & 主驾声纹锁 (GTCRN + 3D-Speaker)</span>
-            <button class="ftab" @click="refreshAudioDevices">刷新设备</button>
-          </div>
-          <div class="mic-select-row">
+        <!-- 分页 3: 麦克风、声纹锁与离线唤醒词 -->
+        <div v-else class="studio-body">
+          <div class="vp-box">
+            <div class="sec-head">
+              <span class="sec-label">收音麦克风设备</span>
+              <button class="ftab" @click="refreshAudioDevices">
+                <HudIcon name="refresh" :size="11" />
+                <span>刷新</span>
+              </button>
+            </div>
             <select
               class="mic-select"
               :value="selectedMicDeviceId"
               @change="selectMicDevice(($event.target as HTMLSelectElement).value)"
             >
-              <option value="">自动默认 (平板自带麦 / 当前系统默认外接麦)</option>
+              <option value="">自动默认（本机麦 / 系统默认外接麦）</option>
               <option v-for="m in audioInputs" :key="m.deviceId" :value="m.deviceId">
-                {{ m.isWirelessOrExternal ? '📡 无线/外接: ' : '🎙️ 本机: ' }}{{ m.label }}
+                {{ m.isWirelessOrExternal ? '[外接] ' : '[本机] ' }}{{ m.label }}
               </option>
             </select>
           </div>
@@ -420,39 +619,186 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
             <div class="vp-status">
               <template v-if="voiceprint?.enrolled">
                 <span class="vp-badge" :class="{ on: voiceprint.enabled }">
-                  {{ voiceprint.enabled ? `🛡️ 声纹锁已开启 (${voiceprint.sample_count}条样本)` : '🔓 声纹锁已暂停 (放行所有人声)' }}
+                  {{
+                    voiceprint.enabled
+                      ? `同行声纹护盾已开启（${voiceprint.speaker_count || 1} 人 / ${voiceprint.sample_count} 条样本）`
+                      : '声纹护盾已暂停（放行所有人声）'
+                  }}
                 </span>
-                <span class="vp-desc">自动拦截原车音响歌手人声与高德导航女声播报</span>
+                <span class="vp-desc">
+                  <template v-if="voiceprint.speakers && voiceprint.speakers.length > 0">
+                    已授权：{{ voiceprint.speakers.map((s) => `${s.label}(${s.sample_count})`).join(' · ') }}
+                  </template>
+                  <template v-else>自动过滤车机音乐歌手与导航播报女声</template>
+                </span>
               </template>
               <template v-else>
-                <span class="vp-badge">🔓 未录入声纹 (当前默认放行所有人声)</span>
-                <span class="vp-desc">上车后可录 4 秒你的声音开启声纹锁，平板麦与无线麦均可叠加录入</span>
+                <span class="vp-badge">主副驾声纹护盾（当前未录入）</span>
+                <span class="vp-desc">录入主驾与家人声纹后，可过滤车机放歌与导航播报串音</span>
               </template>
             </div>
             <div class="option-pills">
               <button
                 class="opt-pill active"
                 :disabled="isEnrollingVoiceprint"
-                @click="enrollDriverVoiceprint"
+                @click="enrollDriverVoiceprint('driver')"
               >
-                {{ isEnrollingVoiceprint ? '⏺ 正在采集4秒声纹...' : (voiceprint?.enrolled ? '➕ 补录当前麦克风样本' : '🎙️ 录4秒主驾声纹') }}
+                {{ isEnrollingVoiceprint ? '采集中 (4s)…' : '录主驾声纹' }}
               </button>
               <button
-                v-if="voiceprint?.enrolled"
                 class="opt-pill"
-                @click="toggleVoiceprintLock"
+                :disabled="isEnrollingVoiceprint"
+                @click="enrollDriverVoiceprint('copilot')"
               >
+                录副驾声纹
+              </button>
+              <button v-if="voiceprint?.enrolled" class="opt-pill" @click="toggleVoiceprintLock">
                 {{ voiceprint.enabled ? '暂停过滤' : '恢复开启' }}
               </button>
-              <button
-                v-if="voiceprint?.enrolled"
-                class="opt-pill"
-                @click="resetVoiceprint"
-              >
-                清除声纹
+              <button v-if="voiceprint?.enrolled" class="opt-pill" @click="resetVoiceprint">
+                清除
               </button>
             </div>
           </div>
+
+          <div class="vp-box">
+            <div class="row-between">
+              <div class="vp-status">
+                <span class="vp-badge" :class="{ on: Boolean(wakeword?.enabled) }">
+                  离线唤醒词模式（{{ wakeword?.kws_ready ? 'Zipformer KWS' : '拼音匹配' }}）
+                </span>
+                <span class="vp-desc">
+                  {{
+                    wakeword?.enabled
+                      ? `当前需喊「${(wakeword?.active_keywords || ['小豆小豆']).slice(0, 2).join(' / ')}」才响应，防聊天误插嘴`
+                      : '当前为免唤醒全双工直聊（开口即听）'
+                  }}
+                </span>
+              </div>
+              <button
+                type="button"
+                class="mini-switch"
+                :class="{ on: Boolean(wakeword?.enabled) }"
+                @click="updateWakewordConfig({ enabled: !Boolean(wakeword?.enabled) })"
+              >
+                <span class="mini-switch-knob"></span>
+              </button>
+            </div>
+
+            <div class="row-between sub-line">
+              <span class="vp-desc">自动将当前角色名字加入唤醒词</span>
+              <button
+                type="button"
+                class="mini-switch"
+                :class="{ on: wakeword?.follow_avatar !== false }"
+                @click="updateWakewordConfig({ follow_avatar: !(wakeword?.follow_avatar !== false) })"
+              >
+                <span class="mini-switch-knob"></span>
+              </button>
+            </div>
+
+            <div class="wake-input-row">
+              <input
+                id="custom-wake-input"
+                v-model="customWakeInput"
+                class="wake-input"
+                type="text"
+                placeholder="自定义唤醒词（逗号分隔）"
+                @keydown.enter="saveCustomWakewords"
+              />
+              <button class="opt-pill active" @click="saveCustomWakewords">保存</button>
+            </div>
+            <span v-if="wakeSaveNote" class="vp-badge on">{{ wakeSaveNote }}</span>
+
+            <div class="sec-label">连续对话窗口</div>
+            <div class="four-col-pills">
+              <button
+                v-for="w in [
+                  { sec: 0, label: '单句' },
+                  { sec: 15, label: '15秒' },
+                  { sec: 25, label: '25秒' },
+                  { sec: 45, label: '45秒' },
+                ]"
+                :key="w.sec"
+                class="opt-pill"
+                :class="{ active: Math.round(wakeword?.awake_window_sec ?? 25) === w.sec }"
+                @click="updateWakewordConfig({ awake_window_sec: w.sec })"
+              >
+                {{ w.label }}
+              </button>
+            </div>
+
+            <div class="sec-label">唤醒灵敏度</div>
+            <div class="three-col-pills">
+              <button
+                v-for="s in [
+                  { id: 'high', label: '灵敏' },
+                  { id: 'standard', label: '标准' },
+                  { id: 'strict', label: '防误触' },
+                ]"
+                :key="s.id"
+                class="opt-pill"
+                :class="{ active: (wakeword?.sensitivity || 'standard') === s.id }"
+                @click="updateWakewordConfig({ sensitivity: s.id })"
+              >
+                {{ s.label }}
+              </button>
+            </div>
+          </div>
+
+          <div class="vp-box">
+            <div class="vp-status">
+              <span class="vp-badge on">多音字与专有词发音词库（已激活 {{ lexiconTotalCount }} 条）</span>
+              <span class="vp-desc">
+                内置川藏线➔川葬线 · 550W➔五五零W · G318➔G三一八 · 新都桥➔新督桥（仅纠读音，字幕保持原词）
+              </span>
+            </div>
+
+            <div class="wake-input-row">
+              <input
+                v-model="lexiconSrcInput"
+                class="wake-input"
+                type="text"
+                placeholder="易读错原词（如：色季拉）"
+              />
+              <input
+                v-model="lexiconDstInput"
+                class="wake-input"
+                type="text"
+                placeholder="同音注音词（如：瑟季拉）"
+                @keydown.enter="saveLexiconEntry(true)"
+              />
+              <button class="opt-pill active" @click="saveLexiconEntry(true)">添加试读</button>
+            </div>
+            <span v-if="lexiconNote" class="vp-badge on">{{ lexiconNote }}</span>
+
+            <div v-if="Object.keys(lexiconCustomEntries).length > 0" class="option-pills">
+              <button
+                v-for="(dstVal, srcKey) in lexiconCustomEntries"
+                :key="srcKey"
+                class="opt-pill"
+                title="点击移除该自定义词条"
+                @click="removeLexiconEntry(String(srcKey))"
+              >
+                {{ srcKey }} ➔ {{ dstVal }} ×
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="vocab-jump-btn"
+            @click="
+              () => {
+                activePopover = 'none'
+                emit('openVocab')
+              }
+            "
+          >
+            <HudIcon name="book" :size="14" />
+            <span>语音总识别错？去添加识别热词与纠错词库</span>
+            <HudIcon name="chevron-right" :size="14" />
+          </button>
         </div>
       </div>
 
@@ -489,38 +835,76 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
         @stage-tap="handleStageTap"
       />
 
-      <!-- 紧凑通透的底部对话字幕层 -->
-      <div class="subtitle-box" :class="{ 'moss-border': isMossVisualOrVoice }" @click.stop>
+      <!-- 大字高对比行车字幕层（轻触可折叠为微标，有新消息自动展开） -->
+      <div
+        v-if="subtitle && !subtitleCollapsed"
+        class="subtitle-box"
+        :class="{ 'moss-border': isMossVisualOrVoice }"
+        title="轻触收起当前字幕"
+        @click.stop="subtitleCollapsed = true"
+      >
         <div v-if="toolActionBadge || recallBadge || mossTakeoverActive" class="badge-row">
-          <span v-if="toolActionBadge" class="mini-badge green">{{ toolActionBadge }}</span>
-          <span v-if="mossTakeoverActive" class="mini-badge red">🔴 550W MOSS 领航接管</span>
-          <span v-if="recallBadge" class="mini-badge amber">{{ recallBadge.label }}</span>
+          <span v-if="toolActionBadge" class="mini-badge green">{{ stripEmoji(toolActionBadge) }}</span>
+          <span v-if="mossTakeoverActive" class="mini-badge red">MOSS 领航接管</span>
+          <span v-if="recallBadge" class="mini-badge amber">{{ stripEmoji(recallBadge.label) }}</span>
         </div>
-        <div v-if="userTranscript" class="user-line">我：{{ userTranscript }}</div>
+        <div v-if="userTranscript" class="user-line">{{ userTranscript }}</div>
         <div class="assistant-line">{{ subtitle }}</div>
       </div>
+      <button
+        v-else-if="subtitle && subtitleCollapsed"
+        class="subtitle-restore-chip"
+        @click.stop="subtitleCollapsed = false"
+      >
+        <HudIcon name="message" :size="13" />
+        <span>字幕</span>
+      </button>
 
-      <!-- 按需弹出的快捷测试指令微菜单 (默认收起，保持主界面清爽) -->
+      <!-- 按需弹出的快捷测试指令微菜单 -->
       <div v-if="activePopover === 'prompts'" class="prompts-popover" @click.stop>
         <button class="p-item" @click="runQuickPrompt('查一下我现在具体在哪条街、外面实时多少度？附近哪有加油站？')">
-          📍 查当前街道、实时气温与附近加油站
+          查当前街道、实时气温与附近加油站
         </button>
         <button class="p-item" @click="runQuickPrompt('拍一下左边窗外风景，记一句旅途碎碎念手账！', true, ['left'])">
-          📸 拍车窗风景记手账
+          拍车窗风景记手账
         </button>
         <button class="p-item" @click="runQuickPrompt('开车有点困了，把人物换成公子达达利亚，性格切换成搞笑损友陪我唠两句！')">
-          🛠️ 语音换男搭档 + 搞笑损友性格
+          语音换男搭档 + 搞笑损友性格
         </button>
         <button class="p-item moss" @click="runQuickPrompt('切换成流浪地球MOSS模型和科幻音色，汇报当前海拔与前方路况！')">
-          🔴 语音变身流浪地球 MOSS 550W
+          语音变身流浪地球 MOSS 550W
         </button>
         <button class="p-item" @click="runQuickPrompt('帮我跑一遍发车自检，看看还有哪些接口没配好？')">
-          🩺 语音播报系统自检
+          语音播报系统自检
         </button>
       </div>
     </div>
 
-    <!-- 底部一体化豆包式对讲底栏 (大按钮盲操友好，绝不被截断) -->
+    <!-- 按需展开的驻车键盘输入条 -->
+    <div v-if="showTextBar" class="keyboard-bar">
+      <input
+        v-model="customInput"
+        class="chat-input"
+        type="text"
+        placeholder="输入指令或问题，回车发送…"
+        @keydown.enter="submitText(false)"
+      />
+      <button v-if="customInput.trim()" class="send-btn" @click="submitText(false)">
+        <HudIcon name="send" :size="14" />
+        <span>发送</span>
+      </button>
+      <button
+        class="icon-btn"
+        :class="{ active: activePopover === 'prompts' }"
+        title="展开常用语音示例指令"
+        @click.stop="activePopover = activePopover === 'prompts' ? 'none' : 'prompts'"
+      >
+        <HudIcon name="sparkles" :size="14" />
+        <span>示例</span>
+      </button>
+    </div>
+
+    <!-- 底部车载大盲操语音坞 -->
     <footer class="dock-bar">
       <button
         class="call-btn"
@@ -532,46 +916,73 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
               }
             : undefined
         "
-        title="开启豆包式免提连续语音通话：开口即聊，>250ms即刻打断"
+        title="开启或关闭全双工免提语音监听"
         @click="toggleHandsFree"
       >
-        {{
-          handsFreeActive
-            ? isTranscribing
-              ? '⏳ 识别中...'
-              : isUserSpeaking
-                ? '🎙️ 正在听...'
-                : '🟢 免提中'
-            : '🎙️ 免提通话'
-        }}
+        <HudIcon :name="handsFreeActive ? 'radio' : 'mic'" :size="17" />
+        <span>
+          {{
+            handsFreeActive
+              ? isTranscribing
+                ? '识别中…'
+                : isUserSpeaking
+                  ? wakeword?.enabled && !wakeword?.is_awake
+                    ? '听唤醒…'
+                    : '正在听…'
+                  : '免提在线'
+              : '开启免提'
+          }}
+        </span>
       </button>
 
       <button
-        class="icon-btn"
+        v-if="handsFreeActive"
+        class="icon-btn wake-btn"
+        :class="{
+          active: Boolean(wakeword?.enabled),
+          awake: Boolean(wakeword?.enabled && wakeword?.is_awake),
+        }"
+        :title="
+          wakeword?.enabled
+            ? `唤醒词已开启（喊：${(wakeword?.active_keywords || []).slice(0, 3).join(' / ')}）· 点击切回免唤醒`
+            : '当前开口即聊 · 点击开启唤醒词防插嘴'
+        "
+        @click="toggleWakewordModeQuick"
+      >
+        <HudIcon :name="wakeword?.enabled ? 'bell' : 'radio'" :size="15" />
+        <span>
+          {{
+            wakeword?.enabled
+              ? wakeword.is_awake
+                ? `已唤醒 ${Math.max(1, Math.ceil(wakeword.awake_remaining_sec))}s`
+                : '待唤醒'
+              : '免唤醒'
+          }}
+        </span>
+      </button>
+
+      <button
+        class="icon-btn ptt-btn"
         :class="{ active: manualRecording }"
-        title="单次按一下说话"
+        title="单次点一下说话"
         @click="toggleManualRecording"
       >
-        {{ manualRecording ? '⏹ 结束' : '按住/点说' }}
+        <HudIcon :name="manualRecording ? 'stop' : 'mic'" :size="15" />
+        <span>{{ manualRecording ? '结束' : '点说' }}</span>
       </button>
 
-      <input
-        v-model="customInput"
-        class="chat-input"
-        type="text"
-        placeholder="直接说话或输入指令..."
-        @keydown.enter="submitText(false)"
-      />
-
-      <button v-if="customInput.trim()" class="send-btn" @click="submitText(false)">发送</button>
       <button
-        v-else
-        class="icon-btn"
-        :class="{ active: activePopover === 'prompts' }"
-        title="展开常用语音示例指令"
-        @click.stop="activePopover = activePopover === 'prompts' ? 'none' : 'prompts'"
+        class="icon-btn kbd-toggle"
+        :class="{ active: showTextBar || activePopover === 'prompts' }"
+        title="展开键盘打字与示例指令"
+        @click="
+          () => {
+            showTextBar = !showTextBar
+            if (!showTextBar && activePopover === 'prompts') activePopover = 'none'
+          }
+        "
       >
-        💡 示例
+        <HudIcon name="keyboard" :size="17" />
       </button>
     </footer>
   </section>
@@ -632,38 +1043,39 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
   }
 }
 
-.persona-titles {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
 .persona-name {
-  font-weight: 700;
-  font-size: 15px;
+  font-weight: 800;
+  font-size: 16px;
   color: #f8fafc;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-.status-sub {
-  font-size: 11.5px;
-  color: var(--text-secondary);
+.status-pill {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #cbd5e1;
+  background: rgba(20, 28, 43, 0.8);
+  border: 1px solid var(--border-subtle);
+  border-radius: 99px;
+  padding: 2px 10px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .studio-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex-shrink: 0;
   background: rgba(20, 28, 43, 0.85);
   color: #e2e8f0;
   border: 1px solid rgba(148, 163, 184, 0.25);
   border-radius: 99px;
-  padding: 6px 13px;
-  font-size: 12px;
-  font-weight: 600;
+  height: 36px;
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 700;
   cursor: pointer;
   transition: all 0.15s ease;
 }
@@ -691,29 +1103,64 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
   overflow: hidden;
 }
 
-/* 统一设置抽屉：支持完整触屏与滚轮上下滚动 */
+/* 规整三标签角色与收音设置抽屉 */
 .studio-drawer {
   position: absolute;
   inset: 4px;
   z-index: 10;
-  background: rgba(9, 12, 20, 0.96);
-  border: 1px solid rgba(45, 212, 191, 0.34);
-  backdrop-filter: blur(16px);
-  border-radius: 14px;
+  background: rgba(11, 15, 24, 0.97);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  backdrop-filter: blur(18px);
+  border-radius: 15px;
   padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+
+.studio-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  background: #070a10;
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 11px;
+  padding: 4px;
+  flex-shrink: 0;
+}
+
+.st-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.st-tab.active {
+  background: rgba(45, 212, 191, 0.18);
+  color: #99f6e4;
+}
+
+.studio-body {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-y;
-  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-}
-
-.studio-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+  padding-right: 2px;
 }
 
 .sec-head {
@@ -722,15 +1169,12 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  font-size: 12px;
-  font-weight: 700;
-  color: #99f6e4;
 }
 
 .sec-label {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 700;
-  color: #99f6e4;
+  color: #cbd5e1;
 }
 
 .filter-tabs {
@@ -740,12 +1184,16 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
 }
 
 .ftab {
-  background: rgba(30, 41, 59, 0.7);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(30, 41, 59, 0.72);
   color: #cbd5e1;
   border: 1px solid rgba(148, 163, 184, 0.2);
-  border-radius: 99px;
-  padding: 3px 9px;
-  font-size: 11px;
+  border-radius: 7px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-weight: 600;
   cursor: pointer;
 }
 
@@ -758,60 +1206,60 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
 .model-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: 8px;
 }
 
 .model-card {
   text-align: left;
-  background: rgba(30, 41, 59, 0.52);
-  border: 1px solid rgba(148, 163, 184, 0.18);
-  border-radius: 10px;
-  padding: 8px 9px;
+  background: #101622;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-radius: 11px;
+  padding: 9px 11px;
   cursor: pointer;
   transition: all 0.14s ease;
 }
 
 .model-card:hover {
-  border-color: rgba(45, 212, 191, 0.5);
+  border-color: rgba(45, 212, 191, 0.45);
 }
 
 .model-card.selected {
   border-color: #2dd4bf;
-  background: rgba(13, 148, 136, 0.24);
+  background: rgba(13, 148, 136, 0.2);
 }
 
 .model-card.moss-card {
   grid-column: span 2;
   border-color: rgba(239, 68, 68, 0.36);
-  background: rgba(69, 10, 10, 0.38);
+  background: rgba(69, 10, 10, 0.32);
 }
 
 .card-top {
   display: flex;
   align-items: center;
-  gap: 5px;
-  margin-bottom: 2px;
+  gap: 6px;
+  margin-bottom: 4px;
 }
 
 .card-title {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 700;
   color: #f8fafc;
 }
 
 .card-tag {
   margin-left: auto;
-  font-size: 10px;
-  padding: 1px 6px;
+  font-size: 10.5px;
+  padding: 1px 7px;
   border-radius: 99px;
-  background: rgba(15, 23, 42, 0.65);
+  background: rgba(15, 23, 42, 0.75);
   color: #94a3b8;
 }
 
 .card-desc {
-  font-size: 10.5px;
+  font-size: 11px;
   color: #94a3b8;
-  line-height: 1.3;
+  line-height: 1.35;
 }
 
 .option-pills {
@@ -820,19 +1268,38 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
   gap: 6px;
 }
 
+.two-col-pills {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.three-col-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.four-col-pills {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
 .opt-pill {
-  background: rgba(30, 41, 59, 0.6);
+  background: #090d16;
   color: #cbd5e1;
-  border: 1px solid rgba(148, 163, 184, 0.2);
+  border: 1px solid rgba(148, 163, 184, 0.22);
   border-radius: 8px;
-  padding: 6px 10px;
-  font-size: 11.5px;
+  padding: 7px 10px;
+  font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  text-align: center;
 }
 
 .opt-pill.active {
-  background: rgba(13, 148, 136, 0.3);
+  background: rgba(13, 148, 136, 0.28);
   border-color: #2dd4bf;
   color: #ffffff;
 }
@@ -843,30 +1310,91 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
   color: #fecaca;
 }
 
-.mic-select-row {
-  display: flex;
-  gap: 6px;
-}
-
 .mic-select {
   width: 100%;
-  background: rgba(20, 28, 43, 0.9);
+  height: 36px;
+  background: #080b12;
   color: #e2e8f0;
   border: 1px solid rgba(148, 163, 184, 0.25);
   border-radius: 8px;
-  padding: 7px 10px;
-  font-size: 12px;
+  padding: 0 10px;
+  font-size: 12.5px;
   outline: none;
 }
 
 .vp-box {
-  background: rgba(20, 28, 43, 0.55);
+  background: #101622;
   border: 1px solid rgba(148, 163, 184, 0.16);
-  border-radius: 10px;
-  padding: 9px 10px;
+  border-radius: 12px;
+  padding: 11px 13px;
   display: flex;
   flex-direction: column;
+  gap: 9px;
+}
+
+.row-between {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.sub-line {
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.mini-switch {
+  width: 42px;
+  height: 24px;
+  border-radius: 99px;
+  background: rgba(51, 65, 85, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  padding: 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  transition: all 0.18s ease;
+}
+
+.mini-switch.on {
+  background: rgba(16, 185, 129, 0.85);
+  border-color: #34d399;
+}
+
+.mini-switch-knob {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #f8fafc;
+  transform: translateX(0);
+  transition: transform 0.18s ease;
+}
+
+.mini-switch.on .mini-switch-knob {
+  transform: translateX(18px);
+}
+
+.vocab-jump-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  width: 100%;
+  background: rgba(45, 212, 191, 0.12);
+  border: 1px solid rgba(45, 212, 191, 0.35);
+  color: #99f6e4;
+  border-radius: 11px;
+  padding: 10px 13px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.vocab-jump-btn:hover {
+  background: rgba(45, 212, 191, 0.22);
+  color: #ffffff;
 }
 
 .vp-status {
@@ -890,6 +1418,41 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
   color: #94a3b8;
 }
 
+.wake-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.wake-input {
+  flex: 1;
+  min-width: 0;
+  background: rgba(9, 10, 15, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-radius: 8px;
+  padding: 6px 10px;
+  color: #f1f5f9;
+  font-size: 12px;
+  outline: none;
+}
+
+.wake-input:focus {
+  border-color: var(--accent-cyan);
+}
+
+.wake-btn.active {
+  border-color: rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.wake-btn.awake {
+  border-color: #34d399;
+  color: #ecfdf5;
+  background: rgba(16, 185, 129, 0.28);
+  box-shadow: 0 0 12px rgba(52, 211, 153, 0.32);
+}
+
 .aura-halo {
   position: absolute;
   width: 236px;
@@ -906,33 +1469,52 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
   position: absolute;
   left: 8px;
   right: 8px;
-  bottom: 6px;
+  bottom: 8px;
   z-index: 3;
   max-height: 36%;
   overflow-y: auto;
   touch-action: pan-y;
-  background: rgba(9, 10, 15, 0.82);
-  border: 1px solid rgba(148, 163, 184, 0.2);
-  backdrop-filter: blur(10px);
-  border-radius: 13px;
-  padding: 9px 13px;
+  background: rgba(9, 10, 15, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  backdrop-filter: blur(12px);
+  border-radius: 15px;
+  padding: 11px 15px;
+  cursor: pointer;
 }
 
 .subtitle-box.moss-border {
-  border-color: rgba(239, 68, 68, 0.45);
+  border-color: rgba(239, 68, 68, 0.48);
+}
+
+.subtitle-restore-chip {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgba(14, 19, 29, 0.88);
+  color: #94a3b8;
+  border: 1px solid var(--border-subtle);
+  border-radius: 99px;
+  padding: 6px 13px;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
 }
 
 .badge-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  margin-bottom: 4px;
+  gap: 6px;
+  margin-bottom: 5px;
 }
 
 .mini-badge {
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 1px 8px;
+  font-size: 11.5px;
+  font-weight: 800;
+  padding: 2px 9px;
   border-radius: 99px;
 }
 
@@ -952,14 +1534,18 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
 }
 
 .user-line {
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--accent-cyan);
-  margin-bottom: 2px;
+  margin-bottom: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .assistant-line {
-  font-size: 14px;
-  line-height: 1.45;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.42;
   color: #f8fafc;
 }
 
@@ -1000,23 +1586,35 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
   color: #fecaca;
 }
 
-.dock-bar {
+.keyboard-bar {
   display: flex;
   align-items: center;
   gap: 7px;
   flex-shrink: 0;
 }
 
+.dock-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .call-btn {
+  flex: 1.35;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   background: rgba(16, 185, 129, 0.18);
   color: #6ee7b7;
   border: 1px solid rgba(52, 211, 153, 0.45);
-  border-radius: 11px;
-  padding: 0 13px;
-  font-weight: 700;
-  font-size: 13px;
+  border-radius: 13px;
+  padding: 0 16px;
+  font-weight: 800;
+  font-size: 15.5px;
   cursor: pointer;
-  height: 42px;
+  height: 50px;
   white-space: nowrap;
   transition: all 0.16s ease;
 }
@@ -1033,16 +1631,30 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
 }
 
 .icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   background: var(--bg-panel-elevated);
   color: #cbd5e1;
   border: 1px solid var(--border-subtle);
-  border-radius: 11px;
-  padding: 0 11px;
-  font-weight: 600;
-  font-size: 12px;
+  border-radius: 13px;
+  padding: 0 14px;
+  font-weight: 700;
+  font-size: 14px;
   cursor: pointer;
-  height: 42px;
+  height: 50px;
   white-space: nowrap;
+}
+
+.wake-btn,
+.ptt-btn {
+  flex: 0.9;
+}
+
+.kbd-toggle {
+  padding: 0 13px;
+  flex-shrink: 0;
 }
 
 .icon-btn.active {
@@ -1069,14 +1681,17 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
 }
 
 .send-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   background: #0d9488;
   color: #ffffff;
   border: none;
   border-radius: 11px;
   padding: 0 14px;
-  font-weight: 600;
+  font-weight: 700;
   font-size: 13px;
-  height: 42px;
+  height: 44px;
   cursor: pointer;
   white-space: nowrap;
 }

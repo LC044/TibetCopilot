@@ -19,6 +19,8 @@ dependencies = [
     "python-multipart>=0.0.12",
     "edge-tts>=7.4.2",
     "mcp>=2.0.0",
+    "pypinyin>=0.53.0",
+    "sentencepiece>=0.2.0",
 ]
 
 [project.optional-dependencies]

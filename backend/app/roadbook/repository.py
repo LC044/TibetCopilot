@@ -5,6 +5,7 @@ G5 + G318 离线路书空间检索引擎（Haversine 毫秒级球面距离匹配
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import sqlite3
 import time
@@ -13,6 +14,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+from ..memory.schema_v2 import connect_memory_db
+from .china_geo_catalog import UNIVERSAL_SAFETY_KB, point_to_polyline_min_dist_km
+from .daylight_planner import evaluate_daylight_and_pass_window
 
 
 def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -49,29 +54,148 @@ class NearbyMilestone:
 
 
 class RoadbookRepository:
-    def __init__(self, db_path: Path, amap_key: str = "") -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        amap_key: str = "",
+        active_trip_id: str = "202701_xian_lhasa_g318",
+    ) -> None:
         self.db_path = db_path
         self.amap_key = amap_key
+        self.active_trip_id: str = active_trip_id
+        self.route_mode: str = "preset_g318"
+        self.destination_name: str = "拉萨"
         self._amap_lock = asyncio.Lock()
         self._last_amap_mono: float = 0.0
         self._adcode_cache: dict[str, tuple[str, str]] = {}
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+    def sync_trip_mode(self, trip_id: str, route_mode: str, destination_name: str) -> None:
+        self.active_trip_id = trip_id
+        self.route_mode = route_mode or "preset_g318"
+        self.destination_name = destination_name or "终点"
 
-    def get_route_context(self, lat: float, lng: float, current_alt_m: float = 0.0) -> dict[str, Any]:
+    def _connect(self) -> sqlite3.Connection:
+        return connect_memory_db(self.db_path)
+
+    def sync_g318_winter_seed_if_outdated(self, root_dir: Path) -> bool:
+        """若本地已有旧版 42 节点 g318_roadbook.db（缺少如美镇 2640m 救急住宿点等），幂等热升级至 48 节点精修冬季版且保留已打卡状态。"""
+        try:
+            with self._connect() as conn:
+                tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "milestones" not in tables:
+                    return False
+                has_rumei = conn.execute(
+                    "SELECT 1 FROM milestones WHERE name LIKE '如美镇%' LIMIT 1"
+                ).fetchone()
+                rongxu_ok = conn.execute(
+                    "SELECT 1 FROM milestones WHERE name LIKE '荣许兵站%' AND category = 'viewpoint' LIMIT 1"
+                ).fetchone()
+                if has_rumei and rongxu_ok:
+                    return False
+                visited_names = {
+                    str(r["name"]): str(r["visited_at"])
+                    for r in conn.execute("SELECT name, visited_at FROM milestones WHERE visited_at IS NOT NULL").fetchall()
+                }
+            import sys
+
+            scripts_dir = str(root_dir / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            from build_g318_roadbook import MILESTONES, SAFETY_KB, SERVICES  # type: ignore
+
+            with self._connect() as conn:
+                conn.execute("DELETE FROM milestones")
+                conn.executemany(
+                    """
+                    INSERT INTO milestones (
+                        route_order, name, category, section_name, lat, lng, altitude_m,
+                        dist_from_xian_km, dist_to_lhasa_km, winter_ice_risk,
+                        driving_tips, cultural_story, photo_spot_hint, geofence_radius_km
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    MILESTONES,
+                )
+                for v_nm, v_ts in visited_names.items():
+                    conn.execute("UPDATE milestones SET visited_at = ? WHERE name = ?", (v_ts, v_nm))
+                conn.execute("DELETE FROM services")
+                conn.executemany(
+                    """
+                    INSERT INTO services (
+                        name, service_type, town_name, lat, lng, altitude_m,
+                        fuel_grades, winter_note, emergency_phone
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    SERVICES,
+                )
+                conn.execute("DELETE FROM winter_safety_kb")
+                conn.executemany(
+                    "INSERT INTO winter_safety_kb (topic, keywords, content) VALUES (?, ?, ?)",
+                    SAFETY_KB,
+                )
+                conn.commit()
+            return True
+        except Exception:
+            return False
+
+    def get_route_context(
+        self,
+        lat: float,
+        lng: float,
+        current_alt_m: float = 0.0,
+        now_hhmm: str | None = None,
+        date_obj: Any = None,
+    ) -> dict[str, Any]:
         """
         根据当前实时 GPS 经纬度，快速定位当前所处 G318 区间、最近节点、前方即将到达的 3 个里程碑与最近加油站/医院。
         全程纯本地 SQLite 计算，耗时 < 2ms，100% 离线可用。
         """
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM milestones ORDER BY route_order ASC").fetchall()
-            service_rows = conn.execute("SELECT * FROM services").fetchall()
+            rows = []
+            if self.route_mode == "custom":
+                try:
+                    rows = conn.execute(
+                        "SELECT * FROM custom_milestones WHERE trip_id = ? ORDER BY route_order ASC",
+                        (self.active_trip_id,),
+                    ).fetchall()
+                except Exception:
+                    rows = []
+            if not rows:
+                try:
+                    rows = conn.execute("SELECT * FROM milestones ORDER BY route_order ASC").fetchall()
+                except Exception:
+                    rows = []
+            try:
+                service_rows = [dict(r) for r in conn.execute("SELECT * FROM services").fetchall()]
+            except Exception:
+                service_rows = []
+            try:
+                corridor_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM trip_corridor_pois WHERE trip_id = ?",
+                        (self.active_trip_id,),
+                    ).fetchall()
+                ]
+            except Exception:
+                corridor_rows = []
+            try:
+                geom_row = conn.execute(
+                    "SELECT polyline_json FROM route_geometries WHERE trip_id = ?",
+                    (self.active_trip_id,),
+                ).fetchone()
+            except Exception:
+                geom_row = None
 
         if not rows:
-            return {"current_section": "未知路段", "nearest": None, "ahead": [], "services_ahead": []}
+            return {
+                "current_section": "未知路段",
+                "nearest": None,
+                "ahead": [],
+                "services_ahead": [],
+                "off_route": False,
+                "corridor_offset_km": 0.0,
+                "route_progress_pct": 0.0,
+            }
 
         milestones: list[NearbyMilestone] = []
         for r in rows:
@@ -97,43 +221,133 @@ class RoadbookRepository:
                 )
             )
 
-        nearest = min(milestones, key=lambda m: m.direct_dist_km)
-        # 前方节点：按西向拉萨路线序号 >= 最近节点（若已极近 <1.5km 则取后续节点）
+        # 环线 / 往返路线防跳点顺序仲裁：避免起终点同城的大环线刚发车就误跳到终点最后节点
+        min_d = min(m.direct_dist_km for m in milestones)
+        max_visited_order = max((m.route_order for m in milestones if m.visited_at), default=0)
+        total_ms = len(milestones)
+        close_candidates = [m for m in milestones if m.direct_dist_km <= min_d + 4.5]
+        if len(close_candidates) > 1 and total_ms >= 3:
+            if max_visited_order >= max(2, total_ms // 2):
+                forward_cands = [m for m in close_candidates if m.route_order >= max_visited_order]
+                nearest = min(forward_cands or close_candidates, key=lambda m: (m.direct_dist_km, m.route_order))
+            else:
+                anchor_ord = max(1, max_visited_order)
+                nearest = min(
+                    close_candidates,
+                    key=lambda m: (
+                        abs(m.route_order - anchor_ord) > max(2, total_ms // 2),
+                        m.direct_dist_km,
+                        m.route_order,
+                    ),
+                )
+        else:
+            nearest = min(milestones, key=lambda m: m.direct_dist_km)
+
+        # 前方节点：按路线推进序号 >= 最近节点（若已极近 <1.5km 则取后续节点）
         start_order = nearest.route_order if nearest.direct_dist_km > 1.5 else nearest.route_order + 1
-        ahead = [m for m in milestones if m.route_order >= start_order][:4]
+        ahead_all = [m for m in milestones if m.route_order >= start_order]
+        ahead = ahead_all[:4]
 
-        services_scored: list[dict[str, Any]] = []
-        for s in service_rows:
-            sd = round(haversine_km(lat, lng, s["lat"], s["lng"]), 1)
-            item = dict(s)
-            item["direct_dist_km"] = sd
-            services_scored.append(item)
-        services_scored.sort(key=lambda x: x["direct_dist_km"])
+        # 合并当前旅程专属走廊离线补给包 (`trip_corridor_pois`) 与内置补给站（非 G318 自定义路线过滤 240km 外的异地站点）
+        merged_services: list[dict[str, Any]] = []
+        seen_svc: set[tuple[str, str]] = set()
+        for c_item in corridor_rows:
+            key = (str(c_item.get("service_type") or ""), str(c_item.get("name") or ""))
+            if key in seen_svc:
+                continue
+            seen_svc.add(key)
+            sd = round(haversine_km(lat, lng, float(c_item["lat"]), float(c_item["lng"])), 1)
+            merged_services.append({**c_item, "direct_dist_km": sd})
 
-        nearest_gas = next((s for s in services_scored if s["service_type"] == "gas_92"), None)
-        nearest_hospital = next((s for s in services_scored if s["service_type"] == "hospital"), None)
-        nearest_hotel = next((s for s in services_scored if s["service_type"] == "oxygen_hotel"), None)
+        for s_item in service_rows:
+            sd = round(haversine_km(lat, lng, float(s_item["lat"]), float(s_item["lng"])), 1)
+            if self.route_mode == "custom" and sd > 240.0 and corridor_rows:
+                continue
+            key = (str(s_item.get("service_type") or ""), str(s_item.get("name") or ""))
+            if key in seen_svc:
+                continue
+            seen_svc.add(key)
+            merged_services.append({**s_item, "direct_dist_km": sd})
+
+        merged_services.sort(key=lambda x: x["direct_dist_km"])
+
+        nearest_gas = next((s for s in merged_services if s["service_type"] == "gas_92"), None)
+        nearest_charger = next((s for s in merged_services if s["service_type"] == "ev_charger"), None)
+        nearest_hospital = next((s for s in merged_services if s["service_type"] == "hospital"), None)
+        nearest_hotel = next((s for s in merged_services if s["service_type"] == "oxygen_hotel"), None)
+
+        # 规划走廊偏航垂距与全线进度百分比计算
+        poly_pts: list[list[float]] = []
+        if geom_row and geom_row["polyline_json"]:
+            try:
+                loaded_poly = json.loads(geom_row["polyline_json"])
+                if isinstance(loaded_poly, list) and len(loaded_poly) >= 2:
+                    poly_pts = loaded_poly
+            except Exception:
+                poly_pts = []
+        if len(poly_pts) < 2:
+            poly_pts = [[m.lat, m.lng] for m in milestones]
+
+        corridor_offset_km, route_progress = point_to_polyline_min_dist_km(lat, lng, poly_pts)
+        off_route_limit_km = 18.0 if len(poly_pts) >= 15 else 38.0
+        is_off_route = bool(len(poly_pts) >= 2 and corridor_offset_km > off_route_limit_km)
+        off_route_hint = (
+            f"当前偏离规划走廊约 {corridor_offset_km:.0f}km，可口头说『按现在位置重新规划去{self.destination_name}』"
+            if is_off_route
+            else ""
+        )
 
         effective_alt = round(current_alt_m) if current_alt_m > 0 else nearest.altitude_m
 
+        # 军事禁拍区 / 公安检查站围栏检测（自动通知黑匣子延时静默停拍）
+        near_tips = f"{nearest.name} {nearest.driving_tips}"
+        guard_radius = max(3.2, float(nearest.geofence_radius_km or 3.0))
+        is_no_photo_zone = bool(
+            nearest.direct_dist_km <= guard_radius
+            and any(k in near_tips for k in ("禁拍", "严禁拍照", "军事", "公安检查站", "入藏检查站", "安检车道"))
+        )
+
+        # 当地真实天文日落与「禁摸黑翻 4000m 垭口 / 天黑前到镇」时间窗推演
+        daylight_window = evaluate_daylight_and_pass_window(
+            lat=lat,
+            lng=lng,
+            current_alt_m=effective_alt,
+            nearest_node=nearest.to_dict(),
+            ahead_nodes=[m.to_dict() for m in ahead_all[:14]],
+            date_obj=date_obj,
+            now_hhmm=now_hhmm,
+        )
+
         return {
             "current_section": nearest.section_name,
+            "destination_name": self.destination_name,
             "estimated_altitude_m": effective_alt,
             "dist_to_lhasa_km": round(nearest.dist_to_lhasa_km, 0),
             "nearest": nearest.to_dict(),
             "ahead": [m.to_dict() for m in ahead],
             "nearest_gas": nearest_gas,
+            "nearest_charger": nearest_charger,
             "nearest_hospital": nearest_hospital,
             "nearest_oxygen_hotel": nearest_hotel,
+            "corridor_offset_km": corridor_offset_km,
+            "route_progress_pct": round(route_progress * 100.0, 1),
+            "off_route": is_off_route,
+            "off_route_hint": off_route_hint,
+            "no_photo_zone": is_no_photo_zone,
+            "daylight_window": daylight_window,
         }
 
     def mark_milestone_visited(self, milestone_id: int) -> None:
+        table = "custom_milestones" if self.route_mode == "custom" else "milestones"
         with self._connect() as conn:
-            conn.execute(
-                "UPDATE milestones SET visited_at = datetime('now', 'localtime') WHERE id = ? AND visited_at IS NULL",
-                (milestone_id,),
-            )
-            conn.commit()
+            try:
+                conn.execute(
+                    f"UPDATE {table} SET visited_at = datetime('now', 'localtime') WHERE id = ? AND visited_at IS NULL",
+                    (milestone_id,),
+                )
+                conn.commit()
+            except Exception:
+                pass
 
     def search_ahead_places(
         self, lat: float, lng: float, category: str = "all", max_km: float = 150.0
@@ -145,10 +359,20 @@ class RoadbookRepository:
 
         with self._connect() as conn:
             if category in ("all", "pass", "town", "city", "viewpoint", "tunnel", "bridge"):
-                rows = conn.execute(
-                    "SELECT * FROM milestones WHERE route_order >= ? ORDER BY route_order ASC",
-                    (nearest_order,),
-                ).fetchall()
+                rows = []
+                if self.route_mode == "custom":
+                    try:
+                        rows = conn.execute(
+                            "SELECT * FROM custom_milestones WHERE trip_id = ? AND route_order >= ? ORDER BY route_order ASC",
+                            (self.active_trip_id, nearest_order),
+                        ).fetchall()
+                    except Exception:
+                        rows = []
+                if not rows:
+                    rows = conn.execute(
+                        "SELECT * FROM milestones WHERE route_order >= ? ORDER BY route_order ASC",
+                        (nearest_order,),
+                    ).fetchall()
                 for r in rows:
                     if category != "all" and r["category"] != category:
                         continue
@@ -165,10 +389,43 @@ class RoadbookRepository:
                             }
                         )
 
-            if category in ("all", "gas_92", "hospital", "oxygen_hotel", "checkpoint"):
-                srows = conn.execute("SELECT * FROM services").fetchall()
+            if category in ("all", "gas_92", "ev_charger", "hospital", "oxygen_hotel", "auto_repair", "checkpoint"):
+                seen_names: set[tuple[str, str]] = set()
+                try:
+                    crows = conn.execute(
+                        "SELECT * FROM trip_corridor_pois WHERE trip_id = ?",
+                        (self.active_trip_id,),
+                    ).fetchall()
+                except Exception:
+                    crows = []
+                for s in crows:
+                    if category != "all" and s["service_type"] != category:
+                        continue
+                    d = round(haversine_km(lat, lng, s["lat"], s["lng"]), 1)
+                    if d <= max_km:
+                        sig = (str(s["service_type"]), str(s["name"]))
+                        seen_names.add(sig)
+                        results.append(
+                            {
+                                "type": s["service_type"],
+                                "name": s["name"],
+                                "dist_km": d,
+                                "altitude_m": s["altitude_m"],
+                                "fuel_grades": s["fuel_grades"],
+                                "tips": s["winter_note"],
+                                "phone": s["emergency_phone"],
+                            }
+                        )
+
+                try:
+                    srows = conn.execute("SELECT * FROM services").fetchall()
+                except Exception:
+                    srows = []
                 for s in srows:
                     if category != "all" and s["service_type"] != category:
+                        continue
+                    sig = (str(s["service_type"]), str(s["name"]))
+                    if sig in seen_names:
                         continue
                     d = round(haversine_km(lat, lng, s["lat"], s["lng"]), 1)
                     if d <= max_km:
@@ -188,15 +445,22 @@ class RoadbookRepository:
         return results[:8]
 
     def search_safety_kb(self, query: str) -> list[dict[str, str]]:
-        """检索冬季高原驾驶与高反离线安全知识库。"""
+        """检索全场景自驾安全知识库（融合高原冰雪高反 + 戈壁横风 + 新能源低温补能 + 长下坡防热衰减 + 雨季落石涉水）。"""
         with self._connect() as conn:
-            rows = conn.execute("SELECT topic, keywords, content FROM winter_safety_kb").fetchall()
+            try:
+                db_rows = [
+                    {"topic": r["topic"], "keywords": r["keywords"], "content": r["content"]}
+                    for r in conn.execute("SELECT topic, keywords, content FROM winter_safety_kb").fetchall()
+                ]
+            except Exception:
+                db_rows = []
 
+        all_entries = [*db_rows, *UNIVERSAL_SAFETY_KB]
         scored: list[tuple[int, dict[str, str]]] = []
         q = query.lower()
-        for r in rows:
+        for r in all_entries:
             kws = [k.strip().lower() for k in r["keywords"].split(",") if k.strip()]
-            hits = sum(1 for k in kws if k in q) + (2 if any(w in r["topic"].lower() for w in q.split()) else 0)
+            hits = sum(2 for k in kws if k in q) + (3 if any(w in r["topic"].lower() for w in q.split() if len(w) >= 2) else 0)
             scored.append((hits, {"topic": r["topic"], "content": r["content"]}))
 
         scored.sort(key=lambda x: x[0], reverse=True)
@@ -223,17 +487,48 @@ class RoadbookRepository:
             )
             conn.commit()
 
-    def get_altitude_climb_30m(self, current_alt_m: float) -> float:
-        """计算过去 30 分钟内的海拔净爬升量（米）。"""
+    def get_altitude_climb_30m(
+        self,
+        current_alt_m: float,
+        trip_id: str | None = None,
+        is_simulated: bool | None = None,
+    ) -> float:
+        """计算当前旅程过去 30 分钟内的海拔净爬升量（米），严格隔离不同旅程与真/仿真信号防串扰误报高反。"""
+        tid = trip_id or self.active_trip_id
         with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT MIN(altitude_m) AS min_alt
-                FROM telemetry_logs
-                WHERE recorded_at >= datetime('now', 'localtime', '-30 minutes')
-                  AND altitude_m > 0
-                """
-            ).fetchone()
+            try:
+                if is_simulated is not None:
+                    row = conn.execute(
+                        """
+                        SELECT MIN(altitude_m) AS min_alt
+                        FROM telemetry_logs
+                        WHERE trip_id = ?
+                          AND is_simulated = ?
+                          AND recorded_at >= datetime('now', 'localtime', '-30 minutes')
+                          AND altitude_m > 0
+                        """,
+                        (tid, 1 if is_simulated else 0),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT MIN(altitude_m) AS min_alt
+                        FROM telemetry_logs
+                        WHERE trip_id = ?
+                          AND recorded_at >= datetime('now', 'localtime', '-30 minutes')
+                          AND altitude_m > 0
+                        """,
+                        (tid,),
+                    ).fetchone()
+            except Exception:
+                row = conn.execute(
+                    """
+                    SELECT MIN(altitude_m) AS min_alt
+                    FROM telemetry_logs
+                    WHERE recorded_at >= datetime('now', 'localtime', '-30 minutes')
+                      AND altitude_m > 0
+                    """
+                ).fetchone()
         if not row or row["min_alt"] is None:
             return 0.0
         return round(max(0.0, current_alt_m - float(row["min_alt"])), 1)

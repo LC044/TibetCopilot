@@ -1,6 +1,6 @@
 ﻿# ==============================================================================
-# TibetCopilot Agent 2.0 一键启动脚本 (车载零刻 SER6 Pro 开机自启 / 桌面一键体验)
-# 启动后副驾 MatePad Pro 10.8" 全屏浏览器访问 http://copilot.local:8000 或 http://127.0.0.1:8000
+# TibetCopilot V4 一键启动脚本 (通用自驾 AI 具身数字人旅伴 · 车载主机自启 / 桌面一键体验)
+# 启动后浏览器访问 http://127.0.0.1:8000 (副驾平板无线直连访问 https://<主机局域网IP>:8443)
 # ==============================================================================
 
 $ErrorActionPreference = "Stop"
@@ -39,6 +39,23 @@ if (-not $ollamaListening -and (Get-Command ollama -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 2
 }
 
+$CosyPy = Join-Path $RootDir "data\models\cosyvoice_engine\.venv\Scripts\python.exe"
+$CosyWeights = Join-Path $RootDir "data\models\CosyVoice2-0.5B\cosyvoice2.yaml"
+$CosyServerScript = Join-Path $RootDir "scripts\cosyvoice_server.py"
+$cosyListening = Get-NetTCPConnection -LocalPort 9880 -State Listen -ErrorAction SilentlyContinue
+if (-not $cosyListening -and (Test-Path $CosyPy) -and (Test-Path $CosyWeights) -and (Test-Path $CosyServerScript)) {
+    Write-Host "[初始化] 后台拉起本机 GPU CosyVoice2-0.5B 超拟真语音大模型服务 (:9880)，正在预热显存..." -ForegroundColor Cyan
+    Start-Process -FilePath $CosyPy -ArgumentList @("-u", $CosyServerScript, "--port", "9880") -WorkingDirectory $RootDir -WindowStyle Hidden
+    for ($w = 0; $w -lt 28; $w++) {
+        Start-Sleep -Seconds 1
+        $healthJson = curl.exe -s "http://127.0.0.1:9880/health" 2>$null
+        if ($healthJson -match '"ready":true') {
+            Write-Host "[就绪] CosyVoice2-0.5B 超拟真语音引擎已上线 (:9880)！" -ForegroundColor Green
+            break
+        }
+    }
+}
+
 $Port = if ($env:COPILOT_PORT) { [int]$env:COPILOT_PORT } else { 8000 }
 if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) {
     Write-Host "[提示] 端口 $Port 已被本机其他服务占用，自动切换至空闲端口 8090..." -ForegroundColor Yellow
@@ -54,9 +71,39 @@ if ((Test-Path $CertPem) -and (Test-Path $KeyPem) -and -not (Get-NetTCPConnectio
     Write-Host "=== TibetCopilot 车载主控已启动 ===" -ForegroundColor Green
     Write-Host "  - 本机访问: http://127.0.0.1:$Port" -ForegroundColor Green
     Write-Host "  - 副驾平板无线直连 (支持平板内置北斗GPS + 免提麦克风): https://<主机局域网IP>:$HttpsPort/?autogps=1" -ForegroundColor Cyan
-    uv run python -c "import asyncio, uvicorn; from app.main import app; c1=uvicorn.Config(app, host='0.0.0.0', port=$Port); c2=uvicorn.Config(app, host='0.0.0.0', port=$HttpsPort, ssl_certfile=r'$CertPem', ssl_keyfile=r'$KeyPem'); asyncio.run(asyncio.gather(uvicorn.Server(c1).serve(), uvicorn.Server(c2).serve()))"
+    $DualBootCode = @"
+import asyncio, uvicorn
+from app.main import app
+
+async def _serve_dual():
+    s1 = uvicorn.Server(uvicorn.Config(app, host='0.0.0.0', port=$Port))
+    s2 = uvicorn.Server(uvicorn.Config(app, host='0.0.0.0', port=$HttpsPort, ssl_certfile=r'$CertPem', ssl_keyfile=r'$KeyPem'))
+    s2.install_signal_handlers = lambda: None
+
+    async def _sync_exit():
+        while not s1.should_exit and not s2.should_exit:
+            await asyncio.sleep(0.25)
+        s1.should_exit = True
+        s2.should_exit = True
+
+    watcher = asyncio.create_task(_sync_exit())
+    try:
+        await asyncio.gather(s1.serve(), s2.serve())
+    finally:
+        watcher.cancel()
+
+asyncio.run(_serve_dual())
+"@
+    try {
+        uv run python -c $DualBootCode
+    } finally {
+        Pop-Location
+    }
 } else {
-    Write-Host "=== TibetCopilot Agent 2.0 车载主控已启动 -> http://127.0.0.1:$Port ===" -ForegroundColor Green
-    uv run uvicorn app.main:app --host 0.0.0.0 --port $Port
+    Write-Host "=== TibetCopilot V4 通用自驾副驾主控已启动 -> http://127.0.0.1:$Port ===" -ForegroundColor Green
+    try {
+        uv run uvicorn app.main:app --host 0.0.0.0 --port $Port
+    } finally {
+        Pop-Location
+    }
 }
-Pop-Location

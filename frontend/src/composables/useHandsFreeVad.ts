@@ -25,11 +25,36 @@ export interface AudioInputItem {
   isWirelessOrExternal: boolean
 }
 
+export interface VoiceprintSpeakerItem {
+  role: string
+  label: string
+  sample_count: number
+}
+
 export interface VoiceprintInfo {
   enrolled: boolean
   enabled: boolean
   sample_count: number
+  speaker_count?: number
+  speakers?: VoiceprintSpeakerItem[]
   threshold: number
+}
+
+export interface WakewordInfo {
+  enabled: boolean
+  engine: string
+  kws_ready: boolean
+  state: 'always_listen' | 'standby' | 'awake'
+  is_awake: boolean
+  awake_remaining_sec: number
+  awake_window_sec: number
+  follow_avatar: boolean
+  sensitivity: 'high' | 'standard' | 'strict'
+  custom_keywords: string[]
+  active_keywords: string[]
+  primary_keyword: string
+  invalid_keywords: string[]
+  last_woken_keyword: string
 }
 
 export interface HandsFreeVadOptions {
@@ -39,7 +64,9 @@ export interface HandsFreeVadOptions {
   isAiSpeaking?: () => boolean
   isAiThinking?: () => boolean
   isVoiceprintLockActive?: () => boolean
+  isWakewordStandby?: () => boolean
   onVoiceprintUpdated?: (vp: VoiceprintInfo) => void
+  onWakewordUpdated?: (ww: WakewordInfo) => void
   onFallbackDemo?: () => void
 }
 
@@ -51,12 +78,12 @@ function normalizeFarFieldFloat32(samples: Float32Array): Float32Array {
     const a = Math.abs(samples[i])
     if (a > maxPeak) maxPeak = a
   }
-  // 极微弱环境底噪/残响 (<= 0.006) 不做暴力拉升，避免将 -44dBFS 残余回声放大喂给 ASR
-  if (maxPeak <= 0.006 || maxPeak >= 0.48) return samples
-  const gain = Math.min(3.6, 0.54 / maxPeak)
+  // 极微弱底噪 (<= 0.01) 或正常响度 (>= 0.36) 保持原波形不拉升，避免放大头尾底噪干扰声母识别
+  if (maxPeak <= 0.01 || maxPeak >= 0.36) return samples
+  const gain = Math.min(2.4, 0.46 / maxPeak)
   const out = new Float32Array(samples.length)
   for (let i = 0; i < samples.length; i++) {
-    out[i] = Math.max(-0.98, Math.min(0.98, samples[i] * gain))
+    out[i] = Math.max(-0.96, Math.min(0.96, samples[i] * gain))
   }
   return out
 }
@@ -98,6 +125,7 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
   let probeMeasureProbSum = 0
   let probeConsecTriggerFrames = 0
   let learnedEchoCeilingRms = 0
+  let echoProbeCooldownUntilMs = 0
   let segmentStartedDuringAi = false
   let segmentConfirmedHuman = false
   let humanConfirmedAtMs = 0
@@ -119,6 +147,7 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
     postAiContinuedVoicedFrames = 0
     if (clearLearnedCeiling) {
       learnedEchoCeilingRms = 0
+      echoProbeCooldownUntilMs = 0
     }
   }
 
@@ -169,9 +198,9 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
 
     const audioConstraints: MediaTrackConstraints = {
       channelCount: 1,
-      // 平板自带远场麦必须开启硬件 AEC 回声消除；近讲无线领夹麦距嘴仅10cm，保留回声抑制但关闭过度自动增益防爆音
+      // 平板/电脑自带远场麦保留单层硬件 AEC+NS（后端不再二次叠 GTCRN）；近讲领夹麦/耳机麦关闭有损频谱降噪与 AGC 保留完整清辅音细节
       echoCancellation: true,
-      noiseSuppression: true,
+      noiseSuppression: !isNearFieldExternal,
       autoGainControl: !isNearFieldExternal,
     }
     if (selectedMicDeviceId.value) {
@@ -195,7 +224,7 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
     }
   }
 
-  async function uploadFloat32Utterance(samples16k: Float32Array) {
+  async function uploadFloat32Utterance(samples16k: Float32Array, source: 'handsfree' | 'manual' = 'handsfree') {
     if (samples16k.length < 3600) {
       opts.onSoftDuck?.(false)
       return
@@ -206,20 +235,27 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
     const wavBlob = new Blob([wavAb], { type: 'audio/wav' })
     const fd = new FormData()
     fd.append('file', wavBlob, 'utterance.wav')
+    fd.append('source', source)
 
-    isTranscribing.value = true
-    micStatusNote.value = '识别语音中...'
+    const standbySilentCheck = source === 'handsfree' && Boolean(opts.isWakewordStandby?.())
+    isTranscribing.value = !standbySilentCheck
+    if (!standbySilentCheck) {
+      micStatusNote.value = '识别语音中...'
+    }
     try {
       const res = await fetch('/api/audio/transcribe', { method: 'POST', body: fd })
       const data = await res.json()
+      if (data.wakeword) {
+        opts.onWakewordUpdated?.(data.wakeword)
+      }
       if (data.ok) {
         micStatusNote.value = ''
       } else {
-        // 若被后端 3D-Speaker 声纹锁判定为“导航女声 / 音乐歌手”或 TTS 自回声，平滑恢复 AI 原播报音量！
+        // 若被后端 3D-Speaker 声纹锁、待唤醒词门控或 TTS 自回声过滤，平滑恢复 AI 原播报音量！
         opts.onSoftDuck?.(false)
         if (data.rejected_reason === 'voiceprint_mismatch') {
           showGentleNote('🛡️ 声纹锁已过滤非主驾人声(导航/音乐)', 2200)
-        } else if (data.rejected_reason === 'tts_self_echo') {
+        } else if (data.rejected_reason === 'wakeword_not_detected' || data.rejected_reason === 'tts_self_echo') {
           micStatusNote.value = ''
         } else if (!handsFreeActive.value) {
           showGentleNote('未捕捉到有效话语，可再说一次', 2200)
@@ -255,12 +291,12 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
         onnxWASMBasePath: '/lib/vad_v2/',
         processorType: 'auto',
         startOnLoad: true,
-        // Silero-VAD v5 神经网络声带概率参数 (针对车内噪声与远近麦通配调优)
-        positiveSpeechThreshold: 0.62,
-        negativeSpeechThreshold: 0.42,
+        // Silero-VAD v5 神经网络声带概率参数 (防吞首字清辅音 + 防句中换气被截断为半句话)
+        positiveSpeechThreshold: 0.50,
+        negativeSpeechThreshold: 0.34,
         minSpeechMs: 250, // AGENTS.md 红线：持续人声 >250ms 确认有效语音
-        preSpeechPadMs: 300, // 预留 300ms 首字缓冲防吞字
-        redemptionMs: 580, // 停顿 580ms 自然收句
+        preSpeechPadMs: 480, // 预留 480ms 充足首字前导缓冲，彻底杜绝吞起音辅音
+        redemptionMs: 880, // 停顿 880ms 自然收句，避免说话中间喘气换气被腰斩为两半
         submitUserSpeechOnPause: false,
         ortConfig: (ort) => {
           ort.env.wasm.numThreads = 1
@@ -290,15 +326,23 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
 
           if (aiSpeaking) {
             postAiContinuedVoicedFrames = 0
+            // 待唤醒守候态下无需在 AI 播报时做 -26dB 扬声器压音试探，彻底杜绝回声导致的音量忽大忽小抽吸卡顿
+            if (opts.isWakewordStandby?.()) {
+              if (probeState !== 'idle') {
+                probeState = 'idle'
+                opts.onSoftDuck?.(false)
+              }
+              return
+            }
             if (probeState === 'idle') {
               recentFrameRms.push(rms)
               if (recentFrameRms.length > 3) recentFrameRms.shift()
 
-              if (!segmentConfirmedHuman) {
-                const echoFloor = Math.max(0.004, learnedEchoCeilingRms)
-                if (probs.isSpeech >= 0.66 && rms > echoFloor) {
+              if (!segmentConfirmedHuman && performance.now() >= echoProbeCooldownUntilMs) {
+                const echoFloor = Math.max(0.012, learnedEchoCeilingRms)
+                if (probs.isSpeech >= 0.72 && rms > echoFloor) {
                   probeConsecTriggerFrames += 1
-                  if (probeConsecTriggerFrames >= 3) {
+                  if (probeConsecTriggerFrames >= 5) {
                     probePreDuckRms =
                       recentFrameRms.reduce((acc, v) => acc + v, 0) / Math.max(1, recentFrameRms.length)
                     probeState = 'settling'
@@ -337,18 +381,19 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
                   humanConfirmedAtMs = performance.now() - 260
                   isUserSpeaking.value = true
                   opts.onSpeechOnset()
-                  const vpLocked = Boolean(opts.isVoiceprintLockActive?.())
-                  if (!vpLocked) {
+                  const deferBargeIn = Boolean(opts.isVoiceprintLockActive?.() || opts.isWakewordStandby?.())
+                  if (!deferBargeIn) {
                     opts.onBargeIn()
                   } else {
                     opts.onSoftDuck?.(true)
                   }
                 } else {
-                  // 能量随扬声器压音同步坍缩 -> 100% 确认为平板自身扬声器回声！记忆该音量下回声包络上限避免反复探测
+                  // 能量随扬声器压音同步坍缩 -> 确认为自身扬声器外放回声！大幅放宽上限(0.35)并加 2.6s 冷却窗，杜绝高动态 CosyVoice2 人声反复压音卡顿
                   learnedEchoCeilingRms = Math.min(
-                    0.09,
-                    Math.max(learnedEchoCeilingRms, probePreDuckRms * 1.48),
+                    0.35,
+                    Math.max(learnedEchoCeilingRms, probePreDuckRms * 1.75),
                   )
+                  echoProbeCooldownUntilMs = performance.now() + 2600
                   isUserSpeaking.value = false
                 }
               }
@@ -394,9 +439,9 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
           }
         },
         onSpeechRealStart: () => {
-          // 若 AI 尚在思考生成阶段（尚未外放发声）且用户持续说话 >=250ms，无回声风险，可直接取消旧生成
-          const vpLocked = Boolean(opts.isVoiceprintLockActive?.())
-          if (!vpLocked && !opts.isAiSpeaking?.() && opts.isAiThinking?.()) {
+          // 若 AI 尚在思考生成阶段（尚未外放发声）且用户持续说话 >=250ms，无回声风险，已唤醒或免唤醒态直接取消旧生成
+          const deferBargeIn = Boolean(opts.isVoiceprintLockActive?.() || opts.isWakewordStandby?.())
+          if (!deferBargeIn && !opts.isAiSpeaking?.() && opts.isAiThinking?.()) {
             opts.onBargeIn()
           }
         },
@@ -485,7 +530,11 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
     const ok = await startSileroMicVad()
     if (!ok) return
     handsFreeActive.value = true
-    showGentleNote('Silero-VAD v5 免提在线 · 开口即聊', 2400)
+    if (opts.isWakewordStandby?.()) {
+      showGentleNote('🔔 离线语音唤醒守候中 · 喊唤醒词应答', 2400)
+    } else {
+      showGentleNote('Silero-VAD v5 免提在线 · 开口即聊', 2400)
+    }
   }
 
   async function restartHandsFreeIfActive() {
@@ -545,7 +594,11 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
     try {
       const s = await openConfiguredMicStream()
       const Ctx = window.AudioContext || (window as any).webkitAudioContext
-      manualRecorderCtx = new Ctx()
+      try {
+        manualRecorderCtx = new Ctx({ sampleRate: 16000 })
+      } catch {
+        manualRecorderCtx = new Ctx()
+      }
       if (manualRecorderCtx.state === 'suspended') {
         await manualRecorderCtx.resume().catch(() => {})
       }
@@ -561,10 +614,22 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
 
       manualProc.onaudioprocess = (ev) => {
         const input = ev.inputBuffer.getChannelData(0)
+        if (Math.abs(ratio - 1) < 0.01) {
+          manualChunks.push(new Float32Array(input))
+          return
+        }
+        // 抗混叠均值积分降采样滤波器 (Boxcar Anti-Aliasing Filter)，消除跳点抽样导致的高频折叠失真
         const out: number[] = []
         while (acc < input.length) {
-          out.push(input[Math.min(input.length - 1, Math.floor(acc))])
-          acc += ratio
+          const startIdx = Math.max(0, Math.floor(acc))
+          const nextAcc = acc + ratio
+          const endIdx = Math.min(input.length, Math.max(startIdx + 1, Math.ceil(nextAcc)))
+          let sum = 0
+          for (let k = startIdx; k < endIdx; k++) {
+            sum += input[k]
+          }
+          out.push(sum / Math.max(1, endIdx - startIdx))
+          acc = nextAcc
         }
         acc -= input.length
         if (out.length > 0) {
@@ -610,7 +675,7 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
     manualChunks = []
     await teardownManualRecorder()
     if (upload && merged.length > 3200) {
-      await uploadFloat32Utterance(merged)
+      await uploadFloat32Utterance(merged, 'manual')
     }
   }
 
@@ -635,9 +700,9 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
   }
 
   /**
-   * 录制 4.2 秒主驾原声样本上传后端 3D-Speaker 建立/叠加声纹质心（支持平板麦与无线领夹麦叠加录入）
+   * 录制 4.2 秒舱内成员原声样本上传后端 3D-Speaker 建立/叠加声纹白名单（支持主驾 driver + 副驾旅伴 copilot 同车交互）
    */
-  async function enrollDriverVoiceprint() {
+  async function enrollDriverVoiceprint(role: 'driver' | 'copilot' | 'passenger' = 'driver', customLabel = '') {
     if (isEnrollingVoiceprint.value) return
     const wasHandsFree = handsFreeActive.value
     if (wasHandsFree) {
@@ -645,8 +710,9 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
       await destroySileroMicVad()
     }
 
+    const roleTitle = role === 'copilot' ? '副驾旅伴' : role === 'passenger' ? '后排同行人' : '主驾车主'
     isEnrollingVoiceprint.value = true
-    showGentleNote('🎙️ 请正常说一句话(4秒):“我是主驾，准备自驾三一八去拉萨”...', 4800)
+    showGentleNote(`🎙️ 正在采集${roleTitle}声纹(4秒):请正常说一句“你好小豆，咱们出发自驾啦”...`, 4800)
 
     const ok = await captureFixedOrManual16k(async (samples16k) => {
       try {
@@ -655,11 +721,13 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
         const wavAb = vadUtils.encodeWAV(normalized, 1, 16000, 1, 16)
         const fd = new FormData()
         fd.append('file', new Blob([wavAb], { type: 'audio/wav' }), 'enroll.wav')
+        fd.append('role', role)
+        if (customLabel) fd.append('label', customLabel)
         const res = await fetch('/api/audio/voiceprint/enroll', { method: 'POST', body: fd })
         const data = await res.json()
         if (data.ok && data.voiceprint) {
           opts.onVoiceprintUpdated?.(data.voiceprint)
-          showGentleNote('✅ 主驾声纹已锁定！自动屏蔽车机音乐人声与导航女声', 3500)
+          showGentleNote(`✅ ${roleTitle}声纹已加入同行白名单！自动屏蔽车机音乐与导航播报`, 3500)
         } else {
           showGentleNote('未录到足够清晰人声，请靠近麦克风重试一次', 3200)
         }

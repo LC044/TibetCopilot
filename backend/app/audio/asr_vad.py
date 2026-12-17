@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import re
 import threading
 import time
@@ -22,6 +23,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from .asr_vocabulary import ASRVocabularyLexicon
+from .wakeword_kws import WakeWordKWSManager
 
 
 class LocalASRVADService:
@@ -33,6 +37,9 @@ class LocalASRVADService:
         gtcrn_path: str = "",
         speaker_model_path: str = "",
         voiceprint_store_path: Path | None = None,
+        kws_model_dir: str = "",
+        wakeword_store_path: Path | None = None,
+        asr_vocab_path: Path | None = None,
         mic_device_name: str = "",
         run_mode: str = "mock_g318",
     ) -> None:
@@ -44,6 +51,12 @@ class LocalASRVADService:
         self.voiceprint_store_path = voiceprint_store_path
         self.mic_device_name = mic_device_name
         self.run_mode = run_mode
+
+        self.wakeword = WakeWordKWSManager(
+            kws_model_dir=kws_model_dir,
+            config_store_path=wakeword_store_path,
+        )
+        self.vocab = ASRVocabularyLexicon(vocab_path=asr_vocab_path)
 
         self._recognizer: Any = None
         self._vad_config: Any = None
@@ -58,15 +71,18 @@ class LocalASRVADService:
         self.on_speech_onset: Callable[[], Awaitable[None]] | None = None
         self.on_barge_in: Callable[[], Awaitable[None]] | None = None
         self.on_utterance: Callable[[str, str], Awaitable[None]] | None = None
+        self.on_wake_event: Callable[[dict[str, Any]], Awaitable[None]] | None = None
 
         self.sherpa_ready = False
+        self.asr_precision = "none"
         self.silero_vad_ready = False
         self.ten_vad_ready = False
         self.gtcrn_ready = False
         self.speaker_verify_ready = False
 
-        # 主驾声纹库 (支持平板自带麦 + 无线领夹麦多次叠加样本，跨麦无缝匹配)
+        # 舱内多人同行声纹白名单库 (支持主驾 driver + 副驾旅伴 copilot + 后排家人 passenger 多角色声纹同车识别，同时拦截车机音乐/导航串音)
         self._enrolled_embeddings: list[np.ndarray] = []
+        self._speaker_profiles: dict[str, dict[str, Any]] = {}
         self.voiceprint_enabled: bool = False
         self.voiceprint_threshold: float = 0.38
         self._last_pcm16_wav: bytes | None = None
@@ -81,21 +97,63 @@ class LocalASRVADService:
 
         self._load_persisted_voiceprint()
 
+    @staticmethod
+    def _default_role_label(role: str) -> str:
+        return {
+            "driver": "主驾车主",
+            "copilot": "副驾旅伴",
+            "passenger": "后排同行人",
+        }.get(role, f"同行人({role})")
+
+    def _rebuild_flat_embeddings(self) -> None:
+        flat: list[np.ndarray] = []
+        for info in self._speaker_profiles.values():
+            flat.extend(info.get("embeddings") or [])
+        self._enrolled_embeddings = flat
+
     def _load_persisted_voiceprint(self) -> None:
         if not self.voiceprint_store_path or not self.voiceprint_store_path.exists():
             return
         try:
             raw = json.loads(self.voiceprint_store_path.read_text(encoding="utf-8"))
-            embs = raw.get("embeddings") or []
-            loaded: list[np.ndarray] = []
-            for vec in embs:
-                arr = np.asarray(vec, dtype=np.float32)
-                norm = float(np.linalg.norm(arr))
-                if arr.ndim == 1 and arr.size >= 128 and norm > 1e-6:
-                    loaded.append(arr / norm)
-            self._enrolled_embeddings = loaded
-            self.voiceprint_enabled = bool(raw.get("enabled", bool(loaded))) and bool(loaded)
+            profiles_raw = raw.get("profiles")
+            loaded_profiles: dict[str, dict[str, Any]] = {}
+            if isinstance(profiles_raw, dict) and profiles_raw:
+                for role_k, p_obj in profiles_raw.items():
+                    vecs: list[np.ndarray] = []
+                    for vec in (p_obj.get("embeddings") or []):
+                        arr = np.asarray(vec, dtype=np.float32)
+                        norm = float(np.linalg.norm(arr))
+                        if arr.ndim == 1 and arr.size >= 128 and norm > 1e-6:
+                            vecs.append(arr / norm)
+                    if vecs:
+                        loaded_profiles[str(role_k)] = {
+                            "role": str(role_k),
+                            "label": str(p_obj.get("label") or self._default_role_label(str(role_k))),
+                            "embeddings": vecs[-5:],
+                        }
+            else:
+                # 100% 向下兼容旧版单列表 embeddings JSON 格式
+                embs = raw.get("embeddings") or []
+                loaded: list[np.ndarray] = []
+                for vec in embs:
+                    arr = np.asarray(vec, dtype=np.float32)
+                    norm = float(np.linalg.norm(arr))
+                    if arr.ndim == 1 and arr.size >= 128 and norm > 1e-6:
+                        loaded.append(arr / norm)
+                if loaded:
+                    loaded_profiles["driver"] = {
+                        "role": "driver",
+                        "label": "主驾车主",
+                        "embeddings": loaded[-5:],
+                    }
+            self._speaker_profiles = loaded_profiles
+            self._rebuild_flat_embeddings()
+            self.voiceprint_enabled = bool(raw.get("enabled", bool(self._enrolled_embeddings))) and bool(
+                self._enrolled_embeddings
+            )
         except Exception:
+            self._speaker_profiles = {}
             self._enrolled_embeddings = []
             self.voiceprint_enabled = False
 
@@ -104,26 +162,54 @@ class LocalASRVADService:
             return
         try:
             self.voiceprint_store_path.parent.mkdir(parents=True, exist_ok=True)
+            profiles_out: dict[str, Any] = {}
+            for role_k, info in self._speaker_profiles.items():
+                vecs = info.get("embeddings") or []
+                if vecs:
+                    profiles_out[role_k] = {
+                        "role": role_k,
+                        "label": info.get("label") or self._default_role_label(role_k),
+                        "embeddings": [v.tolist() for v in vecs[-5:]],
+                    }
+            self._rebuild_flat_embeddings()
             payload = {
                 "enabled": self.voiceprint_enabled,
                 "threshold": self.voiceprint_threshold,
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "embeddings": [v.tolist() for v in self._enrolled_embeddings[-5:]],
+                "embeddings": [v.tolist() for v in self._enrolled_embeddings[-12:]],
+                "profiles": profiles_out,
             }
-            self.voiceprint_store_path.write_text(json.dumps(payload), encoding="utf-8")
+            self.voiceprint_store_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         except Exception:
             pass
 
     def get_voiceprint_status(self) -> dict[str, Any]:
-        enrolled = len(self._enrolled_embeddings) > 0
+        if self._enrolled_embeddings and not self._speaker_profiles:
+            # 兼容单元测试直接向 _enrolled_embeddings 注入向量的场景
+            enrolled = True
+            speakers_list = [{"role": "driver", "label": "主驾车主", "sample_count": len(self._enrolled_embeddings)}]
+        else:
+            enrolled = len(self._enrolled_embeddings) > 0
+            speakers_list = [
+                {
+                    "role": r_k,
+                    "label": str(info.get("label") or self._default_role_label(r_k)),
+                    "sample_count": len(info.get("embeddings") or []),
+                }
+                for r_k, info in self._speaker_profiles.items()
+                if info.get("embeddings")
+            ]
         return {
             "enrolled": enrolled,
             "enabled": bool(enrolled and self.voiceprint_enabled),
             "sample_count": len(self._enrolled_embeddings),
+            "speaker_count": len(speakers_list),
+            "speakers": speakers_list,
             "threshold": self.voiceprint_threshold,
             "engine_ready": self.speaker_verify_ready,
             "gtcrn_denoiser_ready": self.gtcrn_ready,
             "ten_vad_ready": self.ten_vad_ready,
+            "asr_precision": self.asr_precision,
         }
 
     def set_voiceprint_enabled(self, enabled: bool) -> dict[str, Any]:
@@ -134,7 +220,16 @@ class LocalASRVADService:
         self._save_persisted_voiceprint()
         return self.get_voiceprint_status()
 
-    def clear_voiceprint(self) -> dict[str, Any]:
+    def clear_voiceprint(self, role: str | None = None) -> dict[str, Any]:
+        if role and role in self._speaker_profiles:
+            self._speaker_profiles.pop(role, None)
+            self._rebuild_flat_embeddings()
+            if not self._enrolled_embeddings:
+                self.voiceprint_enabled = False
+            self._save_persisted_voiceprint()
+            return self.get_voiceprint_status()
+
+        self._speaker_profiles = {}
         self._enrolled_embeddings = []
         self.voiceprint_enabled = False
         if self.voiceprint_store_path and self.voiceprint_store_path.exists():
@@ -142,6 +237,29 @@ class LocalASRVADService:
                 self.voiceprint_store_path.unlink()
             except Exception:
                 pass
+        return self.get_voiceprint_status()
+
+    def register_speaker_embedding(self, emb: np.ndarray, role: str = "driver", label: str = "") -> dict[str, Any]:
+        """直接注册一条归一化 512 维声纹特征至指定舱内角色（主驾 / 副驾 / 同行人）。"""
+        clean_role = (role or "driver").strip().lower()
+        norm = float(np.linalg.norm(emb))
+        unit_emb = (emb / norm).astype(np.float32) if norm > 1e-6 else emb.astype(np.float32)
+        prof = self._speaker_profiles.get(clean_role)
+        if not prof:
+            prof = {
+                "role": clean_role,
+                "label": (label or "").strip() or self._default_role_label(clean_role),
+                "embeddings": [],
+            }
+            self._speaker_profiles[clean_role] = prof
+        elif label and label.strip():
+            prof["label"] = label.strip()
+        prof["embeddings"].append(unit_emb)
+        if len(prof["embeddings"]) > 5:
+            prof["embeddings"] = prof["embeddings"][-5:]
+        self._rebuild_flat_embeddings()
+        self.voiceprint_enabled = True
+        self._save_persisted_voiceprint()
         return self.get_voiceprint_status()
 
     def init_models(self) -> bool:
@@ -221,28 +339,37 @@ class LocalASRVADService:
             self._speaker_extractor = None
             self.speaker_verify_ready = False
 
-        # 4. 加载 SenseVoice-Small 离线多语种情绪语音识别
-        model_onnx = self.model_dir / "model.int8.onnx"
+        # 4. 加载 sherpa-onnx Zipformer 开放词汇语音唤醒器 (KeywordSpotter)
+        self.wakeword.init_model()
+
+        # 5. 加载 SenseVoice-Small 离线多语种情绪语音识别 (优先使用 FP32 全精度 model.onnx 提升轻声与清辅音准确率，缺失时回退 int8)
+        model_onnx = self.model_dir / "model.onnx"
+        precision = "fp32"
         if not model_onnx.exists():
-            model_onnx = self.model_dir / "model.onnx"
+            model_onnx = self.model_dir / "model.int8.onnx"
+            precision = "int8"
         tokens_txt = self.model_dir / "tokens.txt"
 
         if not (model_onnx.exists() and tokens_txt.exists()):
             self.sherpa_ready = False
+            self.asr_precision = "none"
             return False
 
         try:
+            threads = min(6, max(2, (os.cpu_count() or 4) // 2))
             self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                 model=str(model_onnx),
                 tokens=str(tokens_txt),
-                num_threads=4,
+                num_threads=threads,
                 use_itn=True,
                 language="zh",
             )
             self.sherpa_ready = True
+            self.asr_precision = precision
             return True
         except Exception:
             self.sherpa_ready = False
+            self.asr_precision = "none"
             return False
 
     @staticmethod
@@ -297,10 +424,10 @@ class LocalASRVADService:
         dur = est_duration_sec if (est_duration_sec is not None and est_duration_sec > 0) else max(1.2, len(norm) * 0.24 + 0.9)
         with self._tts_guard_lock:
             base = max(self._tts_active_until_mono, now)
-            self._tts_active_until_mono = min(now + 24.0, base + dur)
+            self._tts_active_until_mono = min(now + 55.0, base + dur)
             self._recent_tts_texts.append((now, norm))
-            cutoff = now - 40.0
-            self._recent_tts_texts = [(ts, s) for ts, s in self._recent_tts_texts if ts >= cutoff][-14:]
+            cutoff = now - 65.0
+            self._recent_tts_texts = [(ts, s) for ts, s in self._recent_tts_texts if ts >= cutoff][-18:]
 
     def clear_tts_playing_window(self) -> None:
         """当发生打断停止外放时，缩短外放活跃保护窗至 1.8 秒残响尾窗（仍保留近期文本防在途回声包）。"""
@@ -361,7 +488,7 @@ class LocalASRVADService:
         now = time.monotonic()
         with self._tts_guard_lock:
             in_active_window = now <= (self._tts_active_until_mono + 4.5)
-            recent = [s for ts, s in self._recent_tts_texts if (now - ts) <= 28.0]
+            recent = [s for ts, s in self._recent_tts_texts if (now - ts) <= 55.0]
 
         # 1) 纯声学 AI 自声纹拦截
         if in_active_window and tts_voice_sim >= 0.54:
@@ -395,29 +522,63 @@ class LocalASRVADService:
 
         return False
 
-    def verify_driver_voiceprint(self, samples_16k: np.ndarray, precomputed_emb: np.ndarray | None = None) -> tuple[bool, float]:
+    def identify_cabin_speaker(
+        self,
+        samples_16k: np.ndarray,
+        precomputed_emb: np.ndarray | None = None,
+    ) -> tuple[bool, float, str, str]:
         """
-        核验当前语音段是否为主驾本人：
-        - 未录入声纹或关闭声纹锁时：100% 放行 (True, 1.0)；
-        - 开启声纹锁时：计算与已录各麦克风样本及质心的最高余弦相似度 (>= 0.38 放行，否则判定为车机导航或音乐人声拦截)。
+        识别当前语音段是否属于已注册的舱内同行白名单（主驾 / 副驾 / 后排伙伴）：
+        返回 `(是否放行, 最高余弦相似度, 角色ID, 角色称呼)`。
         """
         if not self.voiceprint_enabled or len(self._enrolled_embeddings) == 0:
-            return (True, 1.0)
+            return (True, 1.0, "driver", "主驾车主")
         emb = precomputed_emb if precomputed_emb is not None else self.extract_speaker_embedding(samples_16k)
         if emb is None:
-            # 极短口令 (<0.4s 如“停”) 声纹帧不足时不误杀，交由 ASR 词级判断
-            return (True, 1.0)
+            return (True, 1.0, "driver", "主驾车主")
 
-        sims = [float(np.dot(emb, ref)) for ref in self._enrolled_embeddings]
-        centroid = np.mean(np.stack(self._enrolled_embeddings, axis=0), axis=0)
-        c_norm = float(np.linalg.norm(centroid))
-        if c_norm > 1e-6:
-            sims.append(float(np.dot(emb, centroid / c_norm)))
-        best_sim = max(sims)
-        return (best_sim >= self.voiceprint_threshold, round(best_sim, 3))
+        best_sim = -1.0
+        best_role = "driver"
+        best_label = "主驾车主"
 
-    async def enroll_voiceprint_wav_bytes(self, wav_bytes: bytes) -> dict[str, Any]:
-        """接收 4 秒主驾原声 WAV，经 GTCRN 降噪后提取 512 维 3D-Speaker 声纹入库（自动开启声纹锁）。"""
+        if self._speaker_profiles:
+            for r_k, info in self._speaker_profiles.items():
+                vecs = info.get("embeddings") or []
+                if not vecs:
+                    continue
+                role_sims = [float(np.dot(emb, ref)) for ref in vecs]
+                centroid = np.mean(np.stack(vecs, axis=0), axis=0)
+                c_norm = float(np.linalg.norm(centroid))
+                if c_norm > 1e-6:
+                    role_sims.append(float(np.dot(emb, centroid / c_norm)))
+                r_max = max(role_sims)
+                if r_max > best_sim:
+                    best_sim = r_max
+                    best_role = r_k
+                    best_label = str(info.get("label") or self._default_role_label(r_k))
+        else:
+            sims = [float(np.dot(emb, ref)) for ref in self._enrolled_embeddings]
+            centroid = np.mean(np.stack(self._enrolled_embeddings, axis=0), axis=0)
+            c_norm = float(np.linalg.norm(centroid))
+            if c_norm > 1e-6:
+                sims.append(float(np.dot(emb, centroid / c_norm)))
+            best_sim = max(sims)
+
+        return (best_sim >= self.voiceprint_threshold, round(best_sim, 3), best_role, best_label)
+
+    def verify_driver_voiceprint(self, samples_16k: np.ndarray, precomputed_emb: np.ndarray | None = None) -> tuple[bool, float]:
+        """兼容接口：核验当前语音段是否属于舱内已授权同行人声纹库（主驾或已录入副驾旅伴）。"""
+        passed, sim, _, _ = self.identify_cabin_speaker(samples_16k, precomputed_emb=precomputed_emb)
+        return (passed, sim)
+
+    async def enroll_voiceprint_wav_bytes(
+        self,
+        wav_bytes: bytes,
+        role: str = "driver",
+        label: str = "",
+        apply_gtcrn: bool = False,
+    ) -> dict[str, Any]:
+        """接收 4 秒舱内成员原声 WAV 提取 512 维 3D-Speaker 声纹入库（浏览器端已做 WebRTC NS，默认不再叠二次 GTCRN 降噪防失真）。"""
         if not self.sherpa_ready and not self.speaker_verify_ready:
             self.init_models()
         if not self.speaker_verify_ready:
@@ -431,19 +592,15 @@ class LocalASRVADService:
                 if wf.getnchannels() > 1:
                     arr = arr.reshape(-1, wf.getnchannels()).mean(axis=1)
             arr16 = self._resample_to_16k(arr, sr)
-            clean16 = self.denoise_16k(arr16)
+            clean16 = self.denoise_16k(arr16) if apply_gtcrn else arr16
             if not self._has_human_speech_neural(clean16):
                 return {"ok": False, "error": "no_clear_speech"}
             emb = self.extract_speaker_embedding(clean16)
             if emb is None:
                 return {"ok": False, "error": "audio_too_short"}
 
-            self._enrolled_embeddings.append(emb)
-            if len(self._enrolled_embeddings) > 5:
-                self._enrolled_embeddings = self._enrolled_embeddings[-5:]
-            self.voiceprint_enabled = True
-            self._save_persisted_voiceprint()
-            return {"ok": True, "voiceprint": self.get_voiceprint_status()}
+            vp_status = self.register_speaker_embedding(emb, role=role, label=label)
+            return {"ok": True, "enrolled_role": role, "voiceprint": vp_status}
 
         return await asyncio.to_thread(_enroll)
 
@@ -485,7 +642,30 @@ class LocalASRVADService:
         elif "<|SAD|>" in raw_text or "<|Sigh|>" in raw_text or "<|Yawn|>" in raw_text:
             emotion = "tired"
         clean_text = re.sub(r"<\|[^|>]+\|>", "", raw_text).strip()
+        clean_text = self.vocab.apply(clean_text)
         return (clean_text, emotion)
+
+    @staticmethod
+    def _fix_companion_homophones(text: str) -> str:
+        """弥补 SenseVoice CTC 无热词缺陷，仅对无歧义的旅伴唤醒名与核心地标同音错字做轻量纠偏。"""
+        if not text:
+            return text
+        replacements = (
+            ("小度小度", "小豆小豆"),
+            ("小度小豆", "小豆小豆"),
+            ("小豆小度", "小豆小豆"),
+            ("你好小度", "你好小豆"),
+            ("小度同学", "小豆同学"),
+            ("哈喽小度", "哈喽小豆"),
+            ("哲多山", "折多山"),
+            ("新渡桥", "新都桥"),
+            ("崖口", "垭口"),
+        )
+        out = text
+        for wrong, right in replacements:
+            if wrong in out:
+                out = out.replace(wrong, right)
+        return out
 
     def _has_human_speech_neural(self, arr16: np.ndarray) -> bool:
         """使用 TEN-VAD (或 Silero-VAD) 神经网络精确核验是否含人类声带语音。"""
@@ -507,8 +687,199 @@ class LocalASRVADService:
         except Exception:
             return True
 
-    async def transcribe_wav_bytes_detailed(self, wav_bytes: bytes) -> dict[str, Any]:
-        """完整四阶车规识别链：GTCRN 降噪 -> TEN-VAD 验真 -> 3D-Speaker 声纹锁防导航/音乐串音 -> SenseVoice 转写。"""
+    @property
+    def kws_ready(self) -> bool:
+        return self.wakeword.kws_ready
+
+    def _evaluate_16k_pipeline(
+        self,
+        arr16: np.ndarray,
+        bypass_wakeword: bool = False,
+        apply_gtcrn: bool = False,
+    ) -> dict[str, Any]:
+        """
+        统一五阶车规语音识别与唤醒流水线：
+        - 浏览器端录音已由 WebRTC 硬件/C++ NS+AEC 预处理，默认 `apply_gtcrn=False` 杜绝双重有损降噪吞抹清辅音；
+        - 主机裸接无驱动降噪的物理 USB 麦 (`_mic_loop`) 则可按需启用 `apply_gtcrn=True`。
+        """
+        # 1) 按需单层 GTCRN 神经网络降噪
+        clean16 = self.denoise_16k(arr16) if apply_gtcrn else arr16
+
+        # 2) TEN-VAD / Silero-VAD 神经人声校验
+        if not self._has_human_speech_neural(clean16):
+            return {"ok": False, "text": "", "emotion": "neutral", "rejected_reason": "non_speech_noise"}
+
+        # 3) 提取 3D-Speaker 512 维声纹：核验舱内同行白名单（主驾/副驾），再计算与 AI 自身 TTS 声纹相似度
+        emb = self.extract_speaker_embedding(clean16)
+        passed_vp, sim, spk_role, spk_label = self.identify_cabin_speaker(clean16, precomputed_emb=emb)
+        if not passed_vp:
+            return {
+                "ok": False,
+                "text": "",
+                "emotion": "neutral",
+                "rejected_reason": "voiceprint_mismatch",
+                "voiceprint_similarity": sim,
+            }
+
+        tts_sim = self.compute_tts_self_similarity(emb)
+        if self.is_tts_self_echo("", tts_voice_sim=tts_sim, driver_sim=(sim if self.voiceprint_enabled else 0.0)):
+            return {
+                "ok": False,
+                "text": "",
+                "emotion": "neutral",
+                "rejected_reason": "tts_self_echo",
+                "tts_similarity": tts_sim,
+            }
+
+        # 4) 唤醒词门控 (待唤醒休眠态先走 sherpa-onnx KeywordSpotter 声学唤醒检索，未命中直接静默拦截)
+        wake_gate_active = bool(self.wakeword.enabled and not bypass_wakeword)
+        was_awake = self.wakeword.is_awake if wake_gate_active else True
+        acoustic_hit = ""
+        if wake_gate_active and not was_awake:
+            if self.wakeword.kws_ready:
+                acoustic_hit = self.wakeword.spot_keyword_acoustic(clean16, 16000)
+                if not acoustic_hit and self.wakeword.sensitivity != "high":
+                    return {
+                        "ok": False,
+                        "text": "",
+                        "emotion": "neutral",
+                        "rejected_reason": "wakeword_not_detected",
+                        "wakeword": self.wakeword.get_status(),
+                    }
+
+        # 5) SenseVoice 离线转写 + 播报文本双模态自回声终审
+        txt, emo = self.transcribe_samples(clean16, 16000)
+        stripped = re.sub(r"[\s\.,!?;:。，！？；：、~～…\-—]+", "", txt)
+        if not stripped and not acoustic_hit:
+            return {"ok": False, "text": "", "emotion": "neutral", "rejected_reason": "empty_transcript"}
+        if stripped and self.is_tts_self_echo(
+            stripped,
+            tts_voice_sim=tts_sim,
+            driver_sim=(sim if self.voiceprint_enabled else 0.0),
+        ):
+            return {
+                "ok": False,
+                "text": "",
+                "emotion": "neutral",
+                "rejected_reason": "tts_self_echo",
+                "tts_similarity": tts_sim,
+            }
+
+        # 唤醒状态机流转：待唤醒态唤醒 / 已唤醒连续对话窗口 / “退下”主动休眠
+        woke_this_turn = False
+        matched_wake_word = ""
+        if wake_gate_active:
+            if not was_awake:
+                matched_kw, cmd_text, wake_only = self.wakeword.match_and_strip_transcript_prefix(
+                    txt,
+                    acoustic_hit=acoustic_hit,
+                )
+                if not matched_kw:
+                    return {
+                        "ok": False,
+                        "text": "",
+                        "emotion": "neutral",
+                        "rejected_reason": "wakeword_not_detected",
+                        "wakeword": self.wakeword.get_status(),
+                    }
+                self.wakeword.wake_up(matched_kw, wake_only=wake_only)
+                woke_this_turn = True
+                matched_wake_word = matched_kw
+                if wake_only:
+                    return {
+                        "ok": True,
+                        "wake_only": True,
+                        "woke_this_turn": True,
+                        "wake_word": matched_kw,
+                        "text": "",
+                        "raw_text": txt,
+                        "emotion": emo,
+                        "speaker_role": spk_role,
+                        "speaker_label": spk_label,
+                        "voiceprint_similarity": sim,
+                        "tts_similarity": tts_sim,
+                        "denoised": self.gtcrn_ready,
+                        "wakeword": self.wakeword.get_status(),
+                    }
+                txt = cmd_text
+                stripped = re.sub(r"[\s\.,!?;:。，！？；：、~～…\-—]+", "", txt)
+            else:
+                if self.wakeword.is_sleep_dismiss_command(txt):
+                    self.wakeword.enter_standby()
+                    return {
+                        "ok": True,
+                        "sleep_dismiss": True,
+                        "text": "",
+                        "raw_text": txt,
+                        "emotion": emo,
+                        "speaker_role": spk_role,
+                        "speaker_label": spk_label,
+                        "voiceprint_similarity": sim,
+                        "tts_similarity": tts_sim,
+                        "denoised": self.gtcrn_ready,
+                        "wakeword": self.wakeword.get_status(),
+                    }
+                matched_kw, cmd_text, wake_only = self.wakeword.match_and_strip_transcript_prefix(txt)
+                if matched_kw:
+                    self.wakeword.wake_up(matched_kw, wake_only=wake_only)
+                    woke_this_turn = True
+                    matched_wake_word = matched_kw
+                    if wake_only:
+                        return {
+                            "ok": True,
+                            "wake_only": True,
+                            "woke_this_turn": True,
+                            "wake_word": matched_kw,
+                            "text": "",
+                            "raw_text": txt,
+                            "emotion": emo,
+                            "speaker_role": spk_role,
+                            "speaker_label": spk_label,
+                            "voiceprint_similarity": sim,
+                            "tts_similarity": tts_sim,
+                            "denoised": self.gtcrn_ready,
+                            "wakeword": self.wakeword.get_status(),
+                        }
+                    txt = cmd_text
+                    stripped = re.sub(r"[\s\.,!?;:。，！？；：、~～…\-—]+", "", txt)
+                elif self.wakeword.awake_window_sec > 0 and not self.wakeword._pending_single_shot_command:
+                    self.wakeword.wake_up(self.wakeword._last_woken_keyword, wake_only=False)
+        elif self.wakeword.enabled and bypass_wakeword:
+            # 用户手动按了“按住/点说”物理/屏幕键，直接激活连续对话窗口并顺手剥离可能顺嘴带出的唤醒词前缀
+            matched_kw, cmd_text, wake_only = self.wakeword.match_and_strip_transcript_prefix(txt)
+            if self.wakeword.awake_window_sec > 0:
+                self.wakeword.wake_up(matched_kw or "手动按键", wake_only=wake_only)
+            if matched_kw and not wake_only:
+                txt = cmd_text
+                stripped = re.sub(r"[\s\.,!?;:。，！？；：、~～…\-—]+", "", txt)
+
+        dur_sec = len(clean16) / 16000.0
+        if dur_sec < 0.70 and stripped in {"嗯", "啊", "呃", "哦", "噢", "呵", "哈", "唉"}:
+            return {"ok": False, "text": "", "emotion": "neutral", "rejected_reason": "short_filler"}
+
+        return {
+            "ok": True,
+            "wake_only": False,
+            "woke_this_turn": woke_this_turn,
+            "wake_word": matched_wake_word,
+            "text": txt,
+            "emotion": emo,
+            "asr_precision": self.asr_precision,
+            "speaker_role": spk_role,
+            "speaker_label": spk_label,
+            "voiceprint_similarity": sim,
+            "tts_similarity": tts_sim,
+            "denoised": bool(apply_gtcrn and self.gtcrn_ready),
+            "wakeword": self.wakeword.get_status(),
+        }
+
+    async def transcribe_wav_bytes_detailed(
+        self,
+        wav_bytes: bytes,
+        bypass_wakeword: bool = False,
+        apply_gtcrn: bool = False,
+    ) -> dict[str, Any]:
+        """完整五阶车规识别链（浏览器上传默认 apply_gtcrn=False 避免双重降噪吃字）。"""
         self._last_pcm16_wav = wav_bytes
         if not self.sherpa_ready:
             self.init_models()
@@ -527,64 +898,11 @@ class LocalASRVADService:
                     arr = arr.reshape(-1, wf.getnchannels()).mean(axis=1)
 
             arr16 = self._resample_to_16k(arr, sr)
-            # 1) GTCRN 神经网络降噪 (剥离风噪/胎噪/发动机底噪)
-            clean16 = self.denoise_16k(arr16)
-
-            # 2) TEN-VAD / Silero-VAD 神经人声校验
-            if not self._has_human_speech_neural(clean16):
-                return {"ok": False, "text": "", "emotion": "neutral", "rejected_reason": "non_speech_noise"}
-
-            # 3) 提取 3D-Speaker 512 维声纹：先做主驾声纹锁核验，再计算与 AI 自身 TTS 声纹相似度
-            emb = self.extract_speaker_embedding(clean16)
-            passed_vp, sim = self.verify_driver_voiceprint(clean16, precomputed_emb=emb)
-            if not passed_vp:
-                return {
-                    "ok": False,
-                    "text": "",
-                    "emotion": "neutral",
-                    "rejected_reason": "voiceprint_mismatch",
-                    "voiceprint_similarity": sim,
-                }
-
-            tts_sim = self.compute_tts_self_similarity(emb)
-            if self.is_tts_self_echo("", tts_voice_sim=tts_sim, driver_sim=(sim if self.voiceprint_enabled else 0.0)):
-                return {
-                    "ok": False,
-                    "text": "",
-                    "emotion": "neutral",
-                    "rejected_reason": "tts_self_echo",
-                    "tts_similarity": tts_sim,
-                }
-
-            # 4) SenseVoice 离线转写 + 播报文本双模态自回声终审
-            txt, emo = self.transcribe_samples(clean16, 16000)
-            stripped = re.sub(r"[\s\.,!?;:。，！？；：、~～…\-—]+", "", txt)
-            if not stripped:
-                return {"ok": False, "text": "", "emotion": "neutral", "rejected_reason": "empty_transcript"}
-            if self.is_tts_self_echo(
-                stripped,
-                tts_voice_sim=tts_sim,
-                driver_sim=(sim if self.voiceprint_enabled else 0.0),
-            ):
-                return {
-                    "ok": False,
-                    "text": "",
-                    "emotion": "neutral",
-                    "rejected_reason": "tts_self_echo",
-                    "tts_similarity": tts_sim,
-                }
-            dur_sec = len(clean16) / 16000.0
-            if dur_sec < 0.70 and stripped in {"嗯", "啊", "呃", "哦", "噢", "呵", "哈", "唉"}:
-                return {"ok": False, "text": "", "emotion": "neutral", "rejected_reason": "short_filler"}
-
-            return {
-                "ok": True,
-                "text": txt,
-                "emotion": emo,
-                "voiceprint_similarity": sim,
-                "tts_similarity": tts_sim,
-                "denoised": self.gtcrn_ready,
-            }
+            return self._evaluate_16k_pipeline(
+                arr16,
+                bypass_wakeword=bypass_wakeword,
+                apply_gtcrn=apply_gtcrn,
+            )
 
         return await asyncio.to_thread(_pipeline)
 
@@ -670,7 +988,12 @@ class LocalASRVADService:
                             if self.on_speech_onset:
                                 await self.on_speech_onset()
 
-                        if not barge_fired and (now - voice_start_ts) >= 0.25 and not self.voiceprint_enabled:
+                        if (
+                            not barge_fired
+                            and (now - voice_start_ts) >= 0.25
+                            and not self.voiceprint_enabled
+                            and (not self.wakeword.enabled or self.wakeword.is_awake)
+                        ):
                             barge_fired = True
                             if self.on_barge_in:
                                 await self.on_barge_in()
@@ -682,22 +1005,14 @@ class LocalASRVADService:
                             vad.pop()
                             speaking = False
                             if len(samples) >= int(sample_rate * 0.25):
-                                clean = await asyncio.to_thread(self.denoise_16k, samples)
-                                emb = await asyncio.to_thread(self.extract_speaker_embedding, clean)
-                                passed, sim = await asyncio.to_thread(self.verify_driver_voiceprint, clean, emb)
-                                tts_sim = self.compute_tts_self_similarity(emb)
-                                if passed and not self.is_tts_self_echo(
-                                    "", tts_sim, sim if self.voiceprint_enabled else 0.0
-                                ):
-                                    text, emo = await asyncio.to_thread(self.transcribe_samples, clean, sample_rate)
-                                    if (
-                                        text
-                                        and not self.is_tts_self_echo(
-                                            text, tts_sim, sim if self.voiceprint_enabled else 0.0
-                                        )
-                                        and self.on_utterance
-                                    ):
-                                        await self.on_utterance(text, emo)
+                                res = await asyncio.to_thread(self._evaluate_16k_pipeline, samples, False, True)
+                                if res.get("ok"):
+                                    if (res.get("wake_only") or res.get("sleep_dismiss")) and self.on_wake_event:
+                                        await self.on_wake_event(res)
+                                    elif res.get("text") and self.on_utterance:
+                                        if res.get("woke_this_turn") and self.on_wake_event:
+                                            await self.on_wake_event(res)
+                                        await self.on_utterance(str(res["text"]), str(res.get("emotion", "neutral")))
                             speech_buf.clear()
                         elif (now - last_voice_ts) >= 0.58:
                             speaking = False
@@ -705,22 +1020,14 @@ class LocalASRVADService:
                                 vad.reset()
                             if (last_voice_ts - voice_start_ts) >= 0.25 and speech_buf:
                                 full_audio = np.concatenate(speech_buf)
-                                clean = await asyncio.to_thread(self.denoise_16k, full_audio)
-                                emb = await asyncio.to_thread(self.extract_speaker_embedding, clean)
-                                passed, sim = await asyncio.to_thread(self.verify_driver_voiceprint, clean, emb)
-                                tts_sim = self.compute_tts_self_similarity(emb)
-                                if passed and not self.is_tts_self_echo(
-                                    "", tts_sim, sim if self.voiceprint_enabled else 0.0
-                                ):
-                                    text, emo = await asyncio.to_thread(self.transcribe_samples, clean, sample_rate)
-                                    if (
-                                        text
-                                        and not self.is_tts_self_echo(
-                                            text, tts_sim, sim if self.voiceprint_enabled else 0.0
-                                        )
-                                        and self.on_utterance
-                                    ):
-                                        await self.on_utterance(text, emo)
+                                res = await asyncio.to_thread(self._evaluate_16k_pipeline, full_audio, False, True)
+                                if res.get("ok"):
+                                    if (res.get("wake_only") or res.get("sleep_dismiss")) and self.on_wake_event:
+                                        await self.on_wake_event(res)
+                                    elif res.get("text") and self.on_utterance:
+                                        if res.get("woke_this_turn") and self.on_wake_event:
+                                            await self.on_wake_event(res)
+                                        await self.on_utterance(str(res["text"]), str(res.get("emotion", "neutral")))
                             speech_buf.clear()
         except Exception:
             return

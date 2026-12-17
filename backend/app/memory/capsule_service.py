@@ -230,6 +230,50 @@ class CapsuleService:
             conn.commit()
         return self.get_capsule(capsule_id)
 
+    def update_capsule(
+        self,
+        capsule_id: int,
+        user_raw_text: str | None = None,
+        nearest_milestone: str | None = None,
+        tags: str | None = None,
+    ) -> dict[str, Any] | None:
+        """在平板或网页手账库内直接修改录错的随手记文字、地标名或标签。"""
+        existing = self.get_capsule(capsule_id)
+        if not existing:
+            return None
+        new_text = user_raw_text.strip() if user_raw_text is not None else (existing.get("user_raw_text") or "")
+        new_spot = (
+            nearest_milestone.strip()
+            if nearest_milestone is not None
+            else (existing.get("nearest_milestone") or "")
+        )
+        if tags is not None:
+            new_tags = ",".join(t.strip() for t in tags.split(",") if t.strip())
+        else:
+            inferred_tags, _ = infer_tags_and_mood(new_text)
+            old_tags = [t for t in (existing.get("tags") or "").split(",") if t]
+            new_tags = ",".join(dict.fromkeys([*old_tags, *inferred_tags]))
+
+        with connect_memory_db(self.db_path) as conn:
+            conn.execute(
+                """
+                UPDATE memory_capsules
+                SET user_raw_text = ?, nearest_milestone = ?, tags = ?
+                WHERE id = ?
+                """,
+                (new_text, new_spot, new_tags, capsule_id),
+            )
+            conn.commit()
+        return self.get_capsule(capsule_id)
+
+    def delete_capsule(self, capsule_id: int) -> bool:
+        """删除某条录错或测试产生的手账胶囊（级联清理关联媒体记录）。"""
+        with connect_memory_db(self.db_path) as conn:
+            conn.execute("DELETE FROM capsule_media WHERE capsule_id = ?", (capsule_id,))
+            cur = conn.execute("DELETE FROM memory_capsules WHERE id = ?", (capsule_id,))
+            conn.commit()
+            return (cur.rowcount or 0) > 0
+
     def get_capsule(self, capsule_id: int) -> dict[str, Any] | None:
         with connect_memory_db(self.db_path) as conn:
             row = conn.execute("SELECT * FROM memory_capsules WHERE id = ?", (capsule_id,)).fetchone()

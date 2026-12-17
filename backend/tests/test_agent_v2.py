@@ -349,6 +349,7 @@ async def test_live_local_qwen35_multimodal_fast_brain(tmp_path: Path) -> None:
     snaps = await rig.capture_views(["left"], 30.0731, 101.8039, 4298.0, "折多山垭口", trip_day=2)
 
     brain = FastBrain(cfg, repo, recall)
+    brain.network_tier = "L3"
     await brain.ensure_local_ollama()
 
     mem_bundle = recall.recall_for_turn("看看左边雪山风景，咱们的车今天表现咋样？", 2, 4298.0, "康定-新都桥")

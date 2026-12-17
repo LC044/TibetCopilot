@@ -39,17 +39,33 @@ from .persona import (
 # 首句短分句切分器：首句满 8 字遇到逗号/顿号立即切出送 TTS，把首音开口延迟压缩 50%+
 FIRST_CLAUSE_SPLIT_RE = re.compile(r"(?<=[，、。！？!?；;~\n])")
 
-# 智能工具按需挂载：仅在用户话语包含操控/实时查询/记偏好意图词时注入 9 个 JSON 工具 Schema，纯风景闲聊首包直省 ~900ms！
+# 智能工具按需挂载 + 口语祈使句安全兜底：既保证纯闲聊零工具首包极速，又彻底消除换种口语表达就漏挂工具的盲区！
 TOOL_INTENT_TRIGGER_RE = re.compile(
     r"(换|切|变|改|调|选形象|声音|音色|声线|口音|陕西|男声|女声|moss|550|人物|模型|形象|角色|钟离|公子|星野|仙狐|柴犬|小春|名取|阿凯|星瞳|"
     r"性格|人设|毒舌|损友|治愈|沉稳|动作|挥手|卖萌|比耶|比心|星星眼|"
     r"自检|检查|体检|就绪|接口|配置|模块|"
-    r"天气|气温|几度|多少度|冷不冷|热不热|起雾|下雨|下雪|在哪|位置|什么路|哪条街|实况|"
-    r"加油|油站|92|95|充电|医院|卫生院|吸氧|酒店|宾馆|住宿|吃饭|餐馆|面馆|火锅|修车|服务区|附近|周边|哪有|哪里有|多远|"
+    r"天气|气温|几度|多少度|冷不冷|热不热|起雾|下雨|下雪|暴雪|刮风|在哪|位置|什么路|哪条街|实况|"
+    r"日落|天黑|日出|天亮|日照金山|黄金光线|夜路|摸黑|夜翻|来得及|来不来得及|赶到|赶去|住哪|落脚|过夜|好睡|"
+    r"加油|油站|油箱|见底|没油|亏电|没电|表显|92|95|柴油|充电|快充|超充|补能|医院|卫生院|诊所|吸氧|酒店|宾馆|民宿|客栈|住宿|吃饭|餐馆|面馆|火锅|修车|救援|服务区|附近|周边|哪有|哪里有|多远|"
     r"记住|记下|别忘|外号|起名|取名|不喝|不吃|习惯|偏好|"
-    r"安静|闭嘴|别说话|静音|勿扰|专心开|恢复聊天)",
+    r"规划|路线|行程|改道|改去|绕道|绕开|绕行|改走|换条路|折返|偏航|不去|先去|再去|顺道|拐去|途经|目的地|接下来去|"
+    r"提醒|叫我|闹钟|倒计时|分钟后|小时后|点半|到点|到了.*告诉我|还有.*公里|海拔.*提醒|海拔.*告诉|"
+    r"时间轴|回溯|翻一下|查一下|上午|早上|中午|下午|刚才|刚刚|那会儿|几点|原话|拍到了啥|聊了啥|"
+    r"花了|块钱|记一笔|算一笔|花销|\d+\s*(元|块|毛|km|公里|米|分钟|小时|点|%)|加了.*油|充满|油费|电费|过路费|高速费|停车费|房费|门票|记账|账本|账单|开销|花费|总花费|续航|还能跑|剩多少|"
+    r"安静|闭嘴|别说话|别吵|消停|静音|勿扰|专心开|恢复聊天|"
+    r"唤醒|免唤醒|小爱同学|喊名字才|叫名字才)",
     re.IGNORECASE,
 )
+
+IMPERATIVE_TOOL_FALLBACK_RE = re.compile(r"(帮我|替我|给我|麻烦你|请把|把.*(记|改|设|切|关|开|查|换|算))")
+
+
+def should_mount_cockpit_tools(user_text: str) -> bool:
+    """判定当前用户话语是否可能涉及 12 项座舱/行程/账本/提醒/回溯工具调用（含祈使句与量词结构兜底）。"""
+    txt = (user_text or "").strip()
+    if not txt:
+        return False
+    return bool(TOOL_INTENT_TRIGGER_RE.search(txt) or IMPERATIVE_TOOL_FALLBACK_RE.search(txt))
 
 
 class FastBrain:
@@ -71,6 +87,7 @@ class FastBrain:
 
         self.network_tier: str = "L1"
         self.last_rtt_ms: int = 65
+        self._probe_fail_streak: int = 0
         self._probe_task: asyncio.Task[None] | None = None
         self._running = False
         self._resolved_local_model: str | None = None
@@ -172,10 +189,65 @@ class FastBrain:
                 await c.aclose()
                 setattr(self, client_attr, None)
 
+    def _build_probe_targets(self) -> list[tuple[str, dict[str, str]]]:
+        """构建多源高可用网络探测端点列表（优先探测实际配置的主力模型网关，辅以高德/百炼/火山多源防单点抖动误降级）。"""
+        targets: list[tuple[str, dict[str, str]]] = []
+        ep = self.llm_router.resolve_cloud_endpoint("chat", "L1")
+        if ep is not None and not ep.is_local and ep.base_url.startswith("http"):
+            models_url = ep.base_url.rstrip("/") + "/models"
+            hdrs = {"Authorization": f"Bearer {ep.api_key}"} if ep.api_key else {}
+            targets.append((models_url, hdrs))
+        for backup_url in (
+            "https://restapi.amap.com",
+            "https://dashscope.aliyuncs.com",
+            "https://www.volcengine.com",
+        ):
+            if not any(backup_url in u for u, _ in targets):
+                targets.append((backup_url, {}))
+        return targets
+
+    async def probe_network_once(self) -> tuple[str, int]:
+        """执行单轮多源容错网络探测，连续 2 次全端点失败才降级 L3，彻底消除高速基站切换瞬时毛刺。"""
+        targets = self._build_probe_targets()
+        best_rtt: int | None = None
+        for url, hdrs in targets:
+            t0 = time.monotonic()
+            try:
+                hc = self._get_http_client(url, timeout_sec=2.2)
+                if url.endswith("/models"):
+                    resp = await hc.get(url, headers=hdrs, timeout=2.2)
+                else:
+                    resp = await hc.head(url, headers=hdrs, timeout=2.2)
+                if resp.status_code < 500:
+                    rtt_ms = max(1, int((time.monotonic() - t0) * 1000))
+                    best_rtt = rtt_ms if best_rtt is None else min(best_rtt, rtt_ms)
+                    # 首选端点低延迟直通则无需继续探测备用源
+                    if best_rtt < 600:
+                        break
+            except Exception:
+                continue
+
+        if best_rtt is not None:
+            self._probe_fail_streak = 0
+            self.last_rtt_ms = best_rtt
+            self.network_tier = "L1" if best_rtt < 850 else "L2"
+            return (self.network_tier, self.last_rtt_ms)
+
+        self._probe_fail_streak += 1
+        if self._probe_fail_streak >= 2 or self.network_tier == "L3":
+            self.last_rtt_ms = 9999
+            self.network_tier = "L3"
+        else:
+            # 首次全超时先温和切 L2 观察一拍，避免偶发丢包瞬间切断云端流
+            self.last_rtt_ms = max(self.last_rtt_ms, 1200)
+            self.network_tier = "L2"
+        return (self.network_tier, self.last_rtt_ms)
+
     async def _probe_loop(self, get_sim_hint: Callable[[], str | None]) -> None:
         while self._running:
             hint = get_sim_hint()
             if hint in ("L1", "L2", "L3"):
+                self._probe_fail_streak = 0
                 self.network_tier = hint
                 self.last_rtt_ms = {"L1": 65, "L2": 1150, "L3": 9999}[hint]
                 await asyncio.sleep(2.0)
@@ -188,31 +260,43 @@ class FastBrain:
                 await asyncio.sleep(4.0)
                 continue
 
-            t0 = time.monotonic()
-            try:
-                hc = self._get_http_client("https://www.volcengine.com", timeout_sec=2.2)
-                await hc.head("https://www.volcengine.com", timeout=2.2)
-                rtt_ms = int((time.monotonic() - t0) * 1000)
-                self.last_rtt_ms = rtt_ms
-                self.network_tier = "L1" if rtt_ms < 800 else "L2"
-            except Exception:
-                self.last_rtt_ms = 9999
-                self.network_tier = "L3"
+            await self.probe_network_once()
             await asyncio.sleep(3.0)
 
     def _build_deterministic_facts(self, user_text: str, blackboard: WorldStateBlackboard) -> str:
         """L2/L3 确定性代码预检索：把安全知识、前方补给查准喂给模型，消灭小模型工具调用幻觉。"""
         facts: list[str] = []
-        if any(k in user_text for k in ("高反", "头疼", "头晕", "头胀", "暗冰", "打滑", "雪地", "下坡", "刹车", "防滑链", "胎压")):
+        if any(
+            k in user_text
+            for k in (
+                "高反", "头疼", "头晕", "头胀", "暗冰", "打滑", "雪地", "下坡", "刹车",
+                "防滑链", "胎压", "横风", "侧风", "沙尘", "掉电", "低温", "暴雨", "落石",
+                "塌方", "涉水", "犯困", "牦牛", "牛羊",
+            )
+        ):
             kb = self.roadbook.search_safety_kb(user_text)
             for item in kb[:2]:
                 facts.append(f"- {item['topic']}：{item['content']}")
 
-        if any(k in user_text for k in ("油", "加油", "医院", "吸氧", "供氧", "酒店", "住", "垭口", "镇")):
-            places = self.roadbook.search_ahead_places(blackboard.lat, blackboard.lng, category="all", max_km=140.0)
+        if any(
+            k in user_text
+            for k in ("油", "加油", "没油", "充电", "快充", "没电", "补能", "续航", "医院", "吸氧", "供氧", "酒店", "住", "修车", "垭口", "镇")
+        ):
+            places = self.roadbook.search_ahead_places(blackboard.lat, blackboard.lng, category="all", max_km=160.0)
             if places:
-                p_str = "；".join(f"{p['name']}({p['dist_km']}km,海拔{p.get('altitude_m',0)}m)" for p in places[:4])
-                facts.append(f"- 前方140km内节点与补给：{p_str}")
+                p_str = "；".join(f"{p['name']}({p['dist_km']}km,海拔{p.get('altitude_m',0)}m)" for p in places[:5])
+                facts.append(f"- 前方160km内节点与补给：{p_str}")
+        if any(
+            k in user_text
+            for k in ("日落", "天黑", "日出", "日照金山", "夜路", "摸黑", "来得及", "赶到", "赶去", "住哪", "过夜", "落脚")
+        ):
+            dl = blackboard.daylight_window
+            if dl:
+                sol = dl.get("solar") or {}
+                facts.append(
+                    f"- 当地真实天光与落脚推演：日出{sol.get('sunrise_hhmm')}，日照金山黄金窗{sol.get('golden_hour_start_hhmm')}起，"
+                    f"日落{sol.get('sunset_hhmm')}，彻底天黑{sol.get('civil_dusk_hhmm')}；{dl.get('advice','')}"
+                )
         return "\n".join(facts)
 
     async def stream_reply(
@@ -251,6 +335,8 @@ class FastBrain:
                     personality=str(st.get("personality", personality)),
                     character_name=str(st.get("character_name", character_name)),
                     rich_context=rich_flag,
+                    trip_profile=st.get("trip_profile"),
+                    guide_snippets=str(st.get("guide_snippets") or ""),
                 )
             return build_system_prompt(
                 blackboard=blackboard,
@@ -268,7 +354,7 @@ class FastBrain:
 
         # 1. 按任务类型 (vision 看图 vs chat 对话/工具) 动态匹配配置的云端兼容模型
         #    L1 高速云端模型自动开放 24 条深度对话上下文 + 完整路书人文档案，按需挂载工具省去 ~900ms 冗余解析！
-        need_turn_tools = (primary_image_url is None) and bool(TOOL_INTENT_TRIGGER_RE.search(user_text))
+        need_turn_tools = (primary_image_url is None) and should_mount_cockpit_tools(user_text)
         if cloud_ep is not None:
             tag = f"{active_task}_{cloud_ep.model}_{self.network_tier.lower()}"
             cloud_ctx_window = working_context[-6:] if self.network_tier == "L2" else working_context[-24:]
@@ -452,32 +538,55 @@ class FastBrain:
                         await on_emotion(emo, provider_tag)
 
                 if emotion_dispatched:
-                    splitter = (
-                        FIRST_CLAUSE_SPLIT_RE
-                        if (not first_clause_yielded and len(buf) >= 8)
-                        else SENTENCE_SPLIT_RE
-                    )
+                    # 常规整句 (<=36字) 保持按句号/问号/感叹号整句上屏，避免一句话播到逗号时屏幕字幕突兀跳成下半句（底层 :9880 已自动按 6~10 字首子句流式发声）；
+                    # 仅当首句超过 36 字仍无句末标点时才启用逗号软切兜底。
+                    use_first_clause = not first_clause_yielded and len(buf) >= 36
+                    splitter = FIRST_CLAUSE_SPLIT_RE if use_first_clause else SENTENCE_SPLIT_RE
                     parts = splitter.split(buf)
                     if len(parts) > 1:
-                        for p in parts[:-1]:
-                            clean_s = clean_for_speech(p)
+                        if use_first_clause:
+                            clean_s = clean_for_speech("".join(parts[:-1]))
                             if clean_s:
                                 first_clause_yielded = True
                                 yield clean_s
+                        else:
+                            for p in parts[:-1]:
+                                clean_s = clean_for_speech(p)
+                                if clean_s:
+                                    first_clause_yielded = True
+                                    yield clean_s
                         buf = parts[-1]
 
             if tool_calls_acc:
                 tool_results = []
+                recalled_photo_url: str | None = None
                 for tc in tool_calls_acc.values():
                     res = await self._execute_l1_tool(tc["name"], tc["args"], blackboard)
+                    if isinstance(res, dict) and tc["name"] == "recall_timeline_moment":
+                        # 提取时间轴存档照片给支持多模态的模型直接重看，同时避免超长 base64 塞进纯文本 JSON
+                        clean_moments = []
+                        for mom in res.get("moments") or []:
+                            m_copy = dict(mom)
+                            p_url = str(m_copy.pop("photo_data_url", "") or "")
+                            if p_url and not recalled_photo_url:
+                                recalled_photo_url = p_url
+                            clean_moments.append(m_copy)
+                        res = {**res, "moments": clean_moments}
                     tool_results.append(f"[{tc['name']}执行完成]: {json.dumps(res, ensure_ascii=False)}")
-                # 工具执行可能已切换人物形象、音色或性格，立即重建最新人设 System Prompt 让新角色当场接话！
+                # 工具执行可能已切换人物形象、音色、性格或动态路线，立即重建最新人设 System Prompt 让新状态当场生效！
                 refreshed_sys_prompt = sys_prompt_rebuilder() if sys_prompt_rebuilder else sys_prompt
                 followup = (
                     f"车主刚才说：{user_text}\n"
                     f"你已成功执行座舱工具：\n"
                     + "\n".join(tool_results)
-                    + "\n请直接以当前生效的最新角色身份与性格口吻，用1~2句自然鲜活的口语回应车主（不要暴露JSON或函数名）："
+                    + "\n请直接以当前生效的最新角色身份与性格口吻，用1~3句自然鲜活的口语回应车主（不要暴露JSON或函数名）："
+                )
+                can_attach_recalled_img = bool(
+                    recalled_photo_url
+                    and (
+                        ("127.0.0.1" in base_url or "localhost" in base_url)
+                        or (self.llm_router.resolve_cloud_endpoint("chat", "L1") and self.llm_router.resolve_cloud_endpoint("chat", "L1").supports_vision)
+                    )
                 )
                 async for s in self._stream_openai_compatible(
                     base_url=base_url,
@@ -487,7 +596,7 @@ class FastBrain:
                     working_context=working_context,
                     user_text=followup,
                     blackboard=blackboard,
-                    image_data_url=None,
+                    image_data_url=recalled_photo_url if can_attach_recalled_img else None,
                     provider_tag=provider_tag,
                     on_emotion=on_emotion,
                     enable_tools=False,
@@ -583,12 +692,21 @@ class FastBrain:
         if moss_mode:
             risk = ahead.get("winter_ice_risk", "low")
             emo = "warn" if risk in ("high", "extreme") else "calm"
-            tip = ahead.get("driving_tips", "路面附着力正常，请保持巡航车距。")
+            tip = ahead.get("driving_tips", "路面附着力处于安全包线内，请维持巡航车距。")
+            if media_snapshots:
+                slots_str = "、".join(m["camera_slot"] for m in media_snapshots)
+                return (
+                    "calm",
+                    [
+                        f"550W光学阵列已完成{slots_str}视角采样，实时海拔{alt}米坐标已封存至Day{blackboard.trip_day}航行黑匣子。",
+                        f"当前位于{blackboard.current_section}，前方{ahead.get('direct_dist_km', 5)}公里抵达{ahead.get('name', '下一航路点')}。",
+                    ],
+                )
             return (
                 emo,
                 [
-                    f"MOSS提示您：当前位于{blackboard.current_section}，实时海拔{alt}米。",
-                    f"前方{ahead.get('direct_dist_km', 5)}公里抵达{ahead.get('name', '下一节点')}；道路千万条，安全第一条，{tip}",
+                    f"外部通信链路受限，MOSS已切换至550W本地离线领航协议：当前位于{blackboard.current_section}，实时海拔{alt}米。",
+                    f"距离前方{ahead.get('name', '下一航路点')}还有{ahead.get('direct_dist_km', 5)}公里，{tip}",
                 ],
             )
 
