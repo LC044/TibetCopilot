@@ -116,7 +116,15 @@ def _is_valid_key(secret: str, base_url: str = "") -> bool:
 
 def _is_local_url(url: str) -> bool:
     u = (url or "").lower()
-    return ("127.0.0.1" in u) or ("localhost" in u) or ("192.168." in u) or ("10." in u)
+    return (
+        ("127.0.0.1" in u)
+        or ("localhost" in u)
+        or ("host.docker.internal" in u)
+        or (":11434" in u)
+        or ("192.168." in u)
+        or ("10." in u)
+        or ("172." in u)
+    )
 
 
 def _same_origin_host(u1: str, u2: str) -> bool:

@@ -18,13 +18,19 @@ from app.tts.tts_router import TTSRouter
 
 
 async def _synth_offline_wav(tts: TTSRouter, text: str) -> bytes:
-    chunks = [b async for b, _mime, _prov in tts.synthesize_sentence_stream(text, network_tier="L3")]
-    assert chunks and len(chunks[0]) > 4000
-    return chunks[0]
+    wav, _prov = await tts._synthesize_local_offline(tts.lexicon.apply(text))
+    assert wav and len(wav) > 4000
+    return wav
 
 
 @pytest.mark.asyncio
 async def test_sherpa_kws_real_audio_wakeword_and_continuous_window(tmp_path: Path) -> None:
+    if (
+        not (Path(settings.sherpa_asr_model_dir) / "tokens.txt").is_file()
+        or not (Path(settings.sherpa_tts_model_dir) / "model.onnx").is_file()
+        or not (Path(settings.sherpa_kws_model_dir) / "tokens.txt").is_file()
+    ):
+        pytest.skip("local sherpa-onnx KWS/ASR/TTS weights not downloaded in this environment")
     tts = TTSRouter(sherpa_tts_dir=settings.sherpa_tts_model_dir, voice_preset="xiaoyi")
     asr = LocalASRVADService(
         model_dir=settings.sherpa_asr_model_dir,

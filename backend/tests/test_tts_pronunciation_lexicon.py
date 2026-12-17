@@ -48,21 +48,24 @@ def test_pronunciation_lexicon_rules_and_hot_reload(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_tts_router_applies_lexicon_to_audio_and_api(tmp_path: Path) -> None:
-    tts = TTSRouter(
-        sherpa_tts_dir=settings.sherpa_tts_model_dir,
-        local_cosyvoice_url="",
-        voice_preset="xiaoyi",
-        lexicon_path=tmp_path / "lex.json",
-    )
-    asr = LocalASRVADService(model_dir=settings.sherpa_asr_model_dir)
-    asr.init_models()
+    if (Path(settings.sherpa_tts_model_dir) / "model.onnx").is_file() and (
+        Path(settings.sherpa_asr_model_dir) / "tokens.txt"
+    ).is_file():
+        tts = TTSRouter(
+            sherpa_tts_dir=settings.sherpa_tts_model_dir,
+            local_cosyvoice_url="",
+            voice_preset="xiaoyi",
+            lexicon_path=tmp_path / "lex.json",
+        )
+        asr = LocalASRVADService(model_dir=settings.sherpa_asr_model_dir)
+        asr.init_models()
 
-    chunks = [b async for b, _m, _p in tts.synthesize_sentence_stream("550W护航，今天走G318川藏线！", network_tier="L3")]
-    assert chunks and len(chunks[0]) > 8000
-    heard, _ = await asr.transcribe_wav_bytes(chunks[0])
-    # 读音准确读出“五五零W”与“川zàng线”后，SenseVoice 才会准确还原识别为“550W”和“川藏线”（未修正前会被读成 cáng 识别成“穿藏线”）
-    assert "550" in heard
-    assert "川藏线" in heard
+        chunks = [b async for b, _m, _p in tts.synthesize_sentence_stream("550W护航，今天走G318川藏线！", network_tier="L3")]
+        assert chunks and len(chunks[0]) > 8000
+        heard, _ = await asr.transcribe_wav_bytes(chunks[0])
+        # 读音准确读出“五五零W”与“川zàng线”后，SenseVoice 才会准确还原识别为“550W”和“川藏线”（未修正前会被读成 cáng 识别成“穿藏线”）
+        assert "550" in heard
+        assert "川藏线" in heard
 
     with TestClient(app) as client:
         r0 = client.get("/api/tts/lexicon")

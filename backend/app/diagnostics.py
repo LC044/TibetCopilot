@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import os
 import socket
+import sys
 from typing import Any
 
 
@@ -24,7 +26,10 @@ def _is_physical_lan_ip(ip: str) -> bool:
 
 
 def detect_lan_ipv4() -> str:
-    """零公网发包探测本机真实局域网 IPv4 地址 (自动过滤 198.18.* 虚拟网卡与回环地址，优先 192.168.* 热点网段)。"""
+    """零公网发包探测本机真实局域网 IPv4 地址 (优先读取容器宿主机 HOST_LAN_IP，自动过滤 198.18.* 虚拟网卡与回环地址)。"""
+    env_lan_ip = os.getenv("HOST_LAN_IP", "").strip()
+    if env_lan_ip:
+        return env_lan_ip
     candidates: list[str] = []
     try:
         hostname = socket.gethostname()
@@ -246,14 +251,19 @@ def build_preflight_report(orchestrator: Any, port: int = 8000) -> dict[str, Any
             }
         )
     else:
+        is_win = sys.platform == "win32"
         items.append(
             {
                 "id": "offline_tts",
                 "name": "无人区离线语音",
                 "status": "degraded",
-                "badge": "系统 SAPI5 保底",
-                "detail": "未加载 ONNX 离线语音，断网将退回 Windows 系统机械音",
-                "fix_hint": "下载 kokoro-multi-lang-v1_0 至 data/models/",
+                "badge": "系统 SAPI5 保底" if is_win else "在线神经语音 (离线包未装)",
+                "detail": (
+                    "未加载 ONNX 离线语音，断网将退回 Windows 系统机械音"
+                    if is_win
+                    else "有网正常使用超拟真神经语音，完全断网需加载 Kokoro 离线语音包"
+                ),
+                "fix_hint": "下载 kokoro-multi-lang-v1_0 至 data/models/ (容器内可执行 bash /app/scripts/setup_local_models.sh)",
                 "short_gap": "Kokoro离线语音包未加载",
             }
         )

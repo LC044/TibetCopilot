@@ -1,0 +1,64 @@
+# Git & IDE
+.git
+.github
+.vscode
+.idea
+.agent
+.agents
+.claude
+.cursor
+.codex
+
+# Local secrets & runtime credentials
+.env
+.env.*
+!.env.example
+*.local
+llm_routing.json
+*voiceprint*.json
+
+# Internal planning docs
+AGENTS.md
+CLAUDE.md
+docs/
+
+# Python caches & virtualenvs
+**/__pycache__/
+**/*.py[cod]
+**/.venv/
+**/venv/
+**/.pytest_cache/
+**/.ruff_cache/
+**/.mypy_cache/
+.coverage
+htmlcov/
+
+# Frontend local node_modules & dist (built fresh in multi-stage Dockerfile)
+frontend/node_modules/
+frontend/dist/
+
+# Runtime SQLite DBs, user trip archives, TLS certs & heavy local model weights
+data/trips/*
+!data/trips/.gitkeep
+data/certs/*
+!data/certs/.gitkeep
+data/models/*
+!data/models/.gitkeep
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+*.crt
+*.onnx
+!frontend/public/lib/**/*.onnx
+*.bin
+*.gguf
+*.pt
+*.pth
+*.safetensors
+*.tar.bz2
+*.log

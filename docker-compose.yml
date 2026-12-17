@@ -1,0 +1,28 @@
+services:
+  tibet-copilot:
+    image: ghcr.io/lc044/tibetcopilot:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tibet-copilot
+    restart: unless-stopped
+    ports:
+      - "${COPILOT_PORT:-8000}:8000"
+      - "${COPILOT_HTTPS_PORT:-8443}:8443"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TZ: Asia/Shanghai
+      RUN_MODE: "${RUN_MODE:-mock_g318}"
+      HOST_LAN_IP: "${HOST_LAN_IP:-}"
+      ENABLE_HTTPS: "${ENABLE_HTTPS:-true}"
+      AUTO_DOWNLOAD_OFFLINE_MODELS: "${AUTO_DOWNLOAD_OFFLINE_MODELS:-false}"
+      OLLAMA_BASE_URL: "${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}"
+      OLLAMA_MODEL: "${OLLAMA_MODEL:-qwen3.5:4b}"
+      LLM_CHAT_MODE: "${LLM_CHAT_MODE:-cloud}"
+      LLM_CHAT_API_KEY: "${LLM_CHAT_API_KEY:-}"
+      LLM_CHAT_BASE_URL: "${LLM_CHAT_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}"
+      LLM_CHAT_MODEL: "${LLM_CHAT_MODEL:-qwen-vl-plus}"
+      AMAP_WEB_KEY: "${AMAP_WEB_KEY:-}"
+    volumes:
+      - ./data:/app/data

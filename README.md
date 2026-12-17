@@ -116,6 +116,31 @@ Copy-Item .env.example .env
 uv run --project .\backend python .\scripts\hardware_check.py
 ```
 
+### 3. Docker / 飞牛 NAS 容器化部署（GHCR 预构建镜像）
+
+每次推送 `main` 分支或 `v*` 标签将由 GitHub Actions 自动运行测试并发布镜像至 `ghcr.io/lc044/tibetcopilot:latest`（内置零外部 CDN 前端、FFmpeg 中文水印延时合成与自动生成局域网 HTTPS 证书）：
+
+```bash
+# 方式 A：直接使用 docker-compose.yml 拉取镜像启动（自动持久化 ./data 并打通宿主机 Ollama :11434）
+HOST_LAN_IP=192.168.1.110 docker compose up -d
+
+# 方式 B：单条 docker run 启动
+docker run -d --name tibet-copilot \
+  --restart unless-stopped \
+  -p 8000:8000 -p 8443:8443 \
+  --add-host=host.docker.internal:host-gateway \
+  -e HOST_LAN_IP=192.168.1.110 \
+  -e OLLAMA_BASE_URL=http://host.docker.internal:11434/v1 \
+  -v $(pwd)/data:/app/data \
+  ghcr.io/lc044/tibetcopilot:latest
+
+# （可选）按需在容器持久化卷内一键拉取 sherpa-onnx 全套离线语音识别/合成/唤醒/声纹模型
+docker exec -it tibet-copilot bash /app/scripts/setup_local_models.sh
+```
+
+- 桌面浏览器访问：`http://<NAS局域网IP>:8000`
+- 副驾平板无线全功能访问（支持浏览器免提麦克风与内置北斗 GPS）：`https://<NAS局域网IP>:8443/?autogps=1`
+
 ---
 
 ## 运行自动化测试

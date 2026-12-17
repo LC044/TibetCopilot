@@ -159,7 +159,13 @@ class FastBrain:
             pass
 
     def _get_http_client(self, base_url: str, timeout_sec: float) -> httpx.AsyncClient:
-        is_local = ("127.0.0.1" in base_url) or ("localhost" in base_url)
+        u_low = (base_url or "").lower()
+        is_local = (
+            ("127.0.0.1" in u_low)
+            or ("localhost" in u_low)
+            or ("host.docker.internal" in u_low)
+            or (":11434" in u_low)
+        )
         pool_limits = httpx.Limits(max_connections=12, max_keepalive_connections=6, keepalive_expiry=90.0)
         if is_local:
             if self._local_http is None or self._local_http.is_closed:
@@ -584,7 +590,12 @@ class FastBrain:
                 can_attach_recalled_img = bool(
                     recalled_photo_url
                     and (
-                        ("127.0.0.1" in base_url or "localhost" in base_url)
+                        (
+                            "127.0.0.1" in base_url
+                            or "localhost" in base_url
+                            or "host.docker.internal" in base_url
+                            or ":11434" in base_url
+                        )
                         or (self.llm_router.resolve_cloud_endpoint("chat", "L1") and self.llm_router.resolve_cloud_endpoint("chat", "L1").supports_vision)
                     )
                 )
