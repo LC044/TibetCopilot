@@ -23,7 +23,7 @@ const emit = defineEmits<{
 const loading = ref(false)
 const selectedDay = ref<number | null>(null) // null = 全程总览
 const availableDays = ref<number[]>([1])
-const tripsList = ref<Array<{ trip_id: string; trip_title: string; origin_name: string; destination_name: string; current_day: number }>>([])
+const tripsList = ref<Array<{ trip_id: string; trip_title: string; origin_name: string; destination_name: string; current_day: number; route_mode?: string }>>([])
 const activeTripId = ref('')
 
 const tripMeta = reactive({
@@ -33,6 +33,7 @@ const tripMeta = reactive({
   vehicle_name: '自驾座驾',
   started_date: '',
   current_day: 1,
+  route_mode: '',
   route_summary: '',
 })
 
@@ -45,6 +46,7 @@ const currentPos = reactive({
   section_name: '',
   dist_to_dest_km: 0,
   destination_name: '终点',
+  cruise_mode: false,
 })
 
 const archiveStats = reactive({
@@ -439,7 +441,8 @@ onUnmounted(() => {
         <div class="trip-heading">
           <h1>{{ tripMeta.trip_title }}</h1>
           <span class="trip-sub">
-            {{ tripMeta.origin_name }} → {{ tripMeta.destination_name }} ｜ 座驾：{{ tripMeta.vehicle_name }} ｜ 出发：{{ tripMeta.started_date }}
+            {{ tripMeta.route_mode === 'cruise' ? '自由巡航 · 无固定目的地' : `${tripMeta.origin_name} → ${tripMeta.destination_name}` }}
+            ｜ 座驾：{{ tripMeta.vehicle_name }} ｜ 出发：{{ tripMeta.started_date }}
           </span>
         </div>
       </div>
@@ -452,7 +455,7 @@ onUnmounted(() => {
           @change="switchTripInDashboard(($event.target as HTMLSelectElement).value)"
         >
           <option v-for="t in tripsList" :key="t.trip_id" :value="t.trip_id">
-            旅程：{{ t.origin_name }}➔{{ t.destination_name }} ({{ t.trip_title }})
+            旅程：{{ t.route_mode === 'cruise' ? '自由巡航' : `${t.origin_name}➔${t.destination_name}` }} ({{ t.trip_title }})
           </option>
         </select>
 
@@ -505,7 +508,9 @@ onUnmounted(() => {
       <div class="kpi-card">
         <span class="kpi-label"><HudIcon name="waypoint" :size="13" /> 累计实测足迹</span>
         <div class="kpi-value">{{ kpis.driven_km }} <small>km</small></div>
-        <span class="kpi-sub">距{{ currentPos.destination_name }}剩余 {{ Math.round(currentPos.dist_to_dest_km) }} km</span>
+        <span class="kpi-sub">
+          {{ currentPos.cruise_mode ? '自由巡航中 · 无固定目的地' : `距${currentPos.destination_name}剩余 ${Math.round(currentPos.dist_to_dest_km)} km` }}
+        </span>
       </div>
 
       <div class="kpi-card">

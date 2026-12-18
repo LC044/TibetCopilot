@@ -10,9 +10,19 @@ const props = defineProps<{
   drivingMin: number
   distToLhasaKm: number
   destinationName?: string
+  cruiseMode?: boolean
+  headingDeg?: number
   rangeStatus?: RangeStatusSummary | null
   history: Array<{ time: string; altitude_m: number; speed_kmh: number }>
 }>()
+
+const compassInfo = computed(() => {
+  const raw = Number(props.headingDeg ?? 0)
+  const deg = ((Number.isFinite(raw) ? raw : 0) % 360 + 360) % 360
+  const dirs = ['北', '东北', '东', '东南', '南', '西南', '西', '西北']
+  const dir = dirs[Math.round(deg / 45) % 8]
+  return { dir, deg: Math.round(deg) }
+})
 
 const hypoxiaAlert = computed(() => {
   if (props.altitudeM >= 4500) return { text: '极高海拔', cls: 'danger', hasAlert: true }
@@ -92,10 +102,10 @@ const formattedDriving = computed(() => {
 
       <div class="g-divider"></div>
 
-      <!-- 3. 距终点 + 续航/疲劳提示 -->
+      <!-- 3. 距终点 / 自由巡航航向 + 续航/疲劳提示 -->
       <div class="gauge-col dest-col">
         <div class="g-label-row">
-          <span class="g-label">距{{ destinationName || '终点' }}</span>
+          <span class="g-label">{{ cruiseMode ? '自由巡航 · 航向' : `距${destinationName || '终点'}` }}</span>
           <span
             v-if="formattedDriving"
             class="drive-tag"
@@ -105,7 +115,10 @@ const formattedDriving = computed(() => {
             <span>已驾 {{ formattedDriving }}</span>
           </span>
         </div>
-        <div class="g-mid">
+        <div v-if="cruiseMode" class="g-mid cruise-heading">
+          {{ compassInfo.dir }}<span class="g-unit-sm">{{ compassInfo.deg }}°</span>
+        </div>
+        <div v-else class="g-mid">
           {{ Math.round(distToLhasaKm) }}<span class="g-unit-sm">km</span>
         </div>
         <span
@@ -226,6 +239,10 @@ const formattedDriving = computed(() => {
   color: #f1f5f9;
   letter-spacing: -1px;
   white-space: nowrap;
+}
+
+.cruise-heading {
+  color: #99f6e4;
 }
 
 .g-unit-sm {

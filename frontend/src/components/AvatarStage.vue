@@ -33,6 +33,7 @@ const props = defineProps<{
   recallBadge: RecallBadgeItem | null
   voiceprint?: VoiceprintInfo
   wakeword?: WakewordInfo
+  assistantName?: string
 }>()
 
 const emit = defineEmits<{
@@ -153,6 +154,7 @@ const {
   isAiThinking: () => props.status === 'thinking',
   isVoiceprintLockActive: () => Boolean(props.voiceprint?.enrolled && props.voiceprint?.enabled),
   isWakewordStandby: () => Boolean(props.wakeword?.enabled && !props.wakeword?.is_awake),
+  getAssistantName: () => props.assistantName || '小豆',
   onFallbackDemo: () => {
     emit('speechOnset')
     emit('send', '拍一下左边雪山，记一句：今天折多山这日照金山太绝了！', true, ['left'])
@@ -353,7 +355,7 @@ const statusLabel = computed(() => {
       if (props.wakeword.is_awake) {
         return `已唤醒 ${Math.max(1, Math.ceil(props.wakeword.awake_remaining_sec))}s`
       }
-      return `喊「${props.wakeword.primary_keyword || '小豆小豆'}」`
+      return `喊「${props.wakeword.primary_keyword || (props.assistantName ? `${props.assistantName}${props.assistantName}` : '小豆小豆')}」`
     }
     return '开口即聊'
   }

@@ -120,6 +120,9 @@ class ASRVocabularyLexicon:
         self._custom_hotwords: list[str] = list(DEFAULT_ASR_HOTWORDS)
         self._custom_replacements: dict[str, str] = {}
         self._route_hotwords: list[str] = []
+        # 伴侣身份动态词条（助手改名后热同步：新名字热词 + 把内置“小度->小豆”纠偏改指向新名字，不落盘）
+        self._companion_hotwords: list[str] = []
+        self._companion_replacements: dict[str, str] = {}
 
         self._merged_replacements: list[tuple[str, str]] = []
         # 按字长分组的拼音索引
@@ -207,19 +210,28 @@ class ASRVocabularyLexicon:
             pass
 
     def _rebuild_indices_locked(self) -> None:
-        # 1. 合并内置默认替换 + 用户自定义替换，按错词长度降序排列
+        # 1. 合并内置默认替换 + 用户自定义替换 + 伴侣身份动态替换（改名后最高优先级），按错词长度降序排列
         merged_rep = dict(DEFAULT_ASR_REPLACEMENTS)
         for k, v in self._custom_replacements.items():
             ck = k.strip()
             cv = v.strip()
             if ck and cv:
                 merged_rep[ck] = cv
+        for k, v in self._companion_replacements.items():
+            if k and v:
+                merged_rep[k] = v
         self._merged_replacements = sorted(merged_rep.items(), key=lambda kv: len(kv[0]), reverse=True)
 
-        # 2. 构建热词池（用户自定义热词优先级高于自动路线地标热词）
+        # 2. 构建热词池（伴侣身份名字最高优先 > 用户自定义热词 > 自动路线地标热词）
         active_words: list[str] = []
         seen_lower: set[str] = set()
-        sources = list(self._custom_hotwords)
+        sources = list(self._companion_hotwords)
+        renamed = bool(self._companion_hotwords)
+        for w in self._custom_hotwords:
+            # 助手已改名时，跳过旧默认名“小豆”避免与新名字热词互相抢拼音槽位
+            if renamed and w.strip() == "小豆":
+                continue
+            sources.append(w)
         if self.auto_route_hotwords:
             sources.extend(self._route_hotwords)
         for w in sources:
@@ -291,6 +303,31 @@ class ASRVocabularyLexicon:
             if extracted != self._route_hotwords:
                 self._route_hotwords = extracted
                 self._rebuild_indices_locked()
+
+    def sync_companion_terms(self, custom_assistant_name: str = "") -> None:
+        """伴侣改名后热同步 ASR 词库：把自定义名字挂入热词，并将内置“小度->小豆”类纠偏改指向新名字。
+
+        传空字符串表示恢复默认（移除动态词条，回到内置的“小豆”纠偏）。仅改内存索引，不改写用户词库文件。
+        """
+        name = str(custom_assistant_name or "").strip()
+        if name == "小豆":
+            name = ""
+        hot: list[str] = []
+        reps: dict[str, str] = {}
+        if name:
+            hot.append(name)
+            for wrong, right in DEFAULT_ASR_REPLACEMENTS.items():
+                if "小豆" in right:
+                    reps[wrong] = right.replace("小豆", name)
+            reps.setdefault("小豆", name)
+            reps.setdefault("小豆小豆", f"{name}{name}")
+            reps.setdefault("你好小豆", f"你好{name}")
+        with self._lock:
+            if hot == self._companion_hotwords and reps == self._companion_replacements:
+                return
+            self._companion_hotwords = hot
+            self._companion_replacements = reps
+            self._rebuild_indices_locked()
 
     def _correct_cjk_span(
         self,
@@ -476,4 +513,5 @@ class ASRVocabularyLexicon:
                 "replacements": dict(self._custom_replacements),
                 "replacement_count": len(self._custom_replacements),
                 "builtin_replacement_count": len(DEFAULT_ASR_REPLACEMENTS),
+                "companion_assistant_name": self._companion_hotwords[0] if self._companion_hotwords else "",
             }

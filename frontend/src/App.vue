@@ -23,6 +23,7 @@ const {
   voicePreset,
   autoMossHazard,
   mossTakeoverActive,
+  companionIdentity,
   pendingGesture,
   toolActionBadge,
   subtitle,
@@ -62,10 +63,10 @@ const drawerInitialTab = ref<'trip' | 'vocab' | 'models' | 'preflight'>('trip')
 const showFullDashboard = ref(false)
 
 watch(
-  () => tripProfile.trip_title,
-  (t) => {
+  () => [tripProfile.trip_title, companionIdentity.assistant_name] as const,
+  ([t, name]) => {
     if (typeof document !== 'undefined' && t) {
-      document.title = `小豆 · ${t}`
+      document.title = `${name || '小豆'} · ${t}`
     }
   },
   { immediate: true },
@@ -141,6 +142,8 @@ const preflightBadge = computed(() => {
   }
 })
 
+const isCruiseMode = computed(() => tripProfile.route_mode === 'cruise')
+
 async function toggleQuiet() {
   ensureAudioContext()
   const target = quietRemainingMin.value > 0 ? 0 : 30
@@ -182,6 +185,7 @@ async function toggleQuiet() {
       :recall-badge="recallBadge"
       :voiceprint="voiceprint"
       :wakeword="wakeword"
+      :assistant-name="companionIdentity.assistant_name"
       @speech-onset="notifySpeechOnset"
       @soft-duck="setAudioDucked"
       @send="(txt, photo, slots) => sendUserText(txt, photo, slots)"
@@ -199,7 +203,10 @@ async function toggleQuiet() {
             @click="openSettingsDrawer('trip')"
           >
             <HudIcon name="waypoint" :size="14" />
-            <span>D{{ blackboard.trip_day }} · {{ tripProfile.origin_name }} → {{ tripProfile.destination_name }}</span>
+            <span>
+              D{{ blackboard.trip_day }} ·
+              {{ isCruiseMode ? '自由巡航 · 无目的地' : `${tripProfile.origin_name} → ${tripProfile.destination_name}` }}
+            </span>
           </button>
           <button
             class="link-pill"
@@ -270,11 +277,14 @@ async function toggleQuiet() {
           :driving-min="telemetry.continuous_driving_min"
           :dist-to-lhasa-km="routeContext.dist_to_lhasa_km"
           :destination-name="tripProfile.destination_name"
+          :cruise-mode="isCruiseMode"
+          :heading-deg="telemetry.heading_deg"
           :range-status="rangeStatus"
           :history="altitudeHistory"
         />
 
         <RoadbookCard
+          :cruise-mode="isCruiseMode"
           :section-name="routeContext.current_section"
           :ahead="routeContext.ahead"
           :nearest-gas="routeContext.nearest_gas"

@@ -9,6 +9,7 @@ TibetCopilot 座舱具身控制工具集 (Cockpit AI Tool Registry)：
 6. search_ahead_places: 检索 G318 前方垭口、加油站、医院、供氧酒店
 7. remember_companion_fact: 记录车主偏好、身体高反基线或共同梗
 8. toggle_quiet_mode: 开启或解除静默护航模式
+9. set_companion_identity: 给副驾起名/改名，或设定/修改 AI 对主驾的称呼、称呼频率与自称方式（全局持久化，热生效）
 """
 
 from __future__ import annotations
@@ -49,7 +50,7 @@ PERSONALITY_CATALOG: dict[str, dict[str, str]] = {
     "moss_scifi": {
         "label": "MOSS科幻",
         "directive": (
-            "【性格设定：流浪地球 MOSS (550W) 量子领航核心】以第三人称「MOSS」自指（绝不自称“我”），称呼对方为「驾驶员」；"
+            "【性格设定：流浪地球 MOSS (550W) 量子领航核心】严格按【称谓与人设纪律】用第三人称自指（绝不自称“我”）并称呼车主；"
             "基于物理数据与概率逻辑平直陈述结论，偶带俯视人类感性冲动的克制冷幽默，严禁任何语气助词与温馨客服套话。"
         ),
     },
@@ -430,6 +431,40 @@ COCKPIT_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["enabled"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_companion_identity",
+            "description": (
+                "当车主想给副驾AI起名字或改名字（如“以后叫你小满”“你就叫阿藏吧”），"
+                "或指定/修改AI对主驾的称呼（如“叫我老周就行”“别叫车主了，叫我哥”）、称呼频率与自称方式时调用。"
+                "只传车主本次要改的字段即可，其余字段不传；传空字符串表示恢复默认（名字恢复“小豆”，称呼恢复不强制称呼）。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "assistant_name": {
+                        "type": "string",
+                        "description": "可选：给助手起的新名字（2~8 个中文或英文字母，不能含退下/闭嘴/静音等语音控制词）；空字符串恢复默认",
+                    },
+                    "driver_address": {
+                        "type": "string",
+                        "description": "可选：助手对主驾的称呼（1~6 个字，如“老周”“哥”“老板”）；空字符串恢复默认不强制称呼",
+                    },
+                    "driver_address_mode": {
+                        "type": "string",
+                        "enum": ["rare", "often"],
+                        "description": "可选：称呼频率，rare=偶尔叫一声（默认），often=经常叫",
+                    },
+                    "assistant_self_ref": {
+                        "type": "string",
+                        "enum": ["auto", "first_person", "name", "third_person"],
+                        "description": "可选：自称方式，auto=跟随性格默认，first_person=用“我”，name=用名字自称，third_person=第三人称自称名字",
+                    },
+                },
             },
         },
     },

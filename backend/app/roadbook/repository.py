@@ -72,7 +72,49 @@ class RoadbookRepository:
     def sync_trip_mode(self, trip_id: str, route_mode: str, destination_name: str) -> None:
         self.active_trip_id = trip_id
         self.route_mode = route_mode or "preset_g318"
-        self.destination_name = destination_name or "终点"
+        if self.route_mode == "cruise":
+            self.destination_name = "自由巡航"
+        else:
+            self.destination_name = destination_name or "终点"
+
+    def _build_cruise_route_context(
+        self, lat: float, lng: float, current_alt_m: float = 0.0
+    ) -> dict[str, Any]:
+        """自由巡航模式（无固定目的地）：不套用任何规划路线/里程碑走廊，仅返回实时定位与就近补给。"""
+        with self._connect() as conn:
+            try:
+                service_rows = [dict(r) for r in conn.execute("SELECT * FROM services").fetchall()]
+            except Exception:
+                service_rows = []
+        merged_services: list[dict[str, Any]] = []
+        for s_item in service_rows:
+            sd = round(haversine_km(lat, lng, float(s_item["lat"]), float(s_item["lng"])), 1)
+            if sd <= 60.0:
+                merged_services.append({**s_item, "direct_dist_km": sd})
+        merged_services.sort(key=lambda x: x["direct_dist_km"])
+        nearest_gas = next((s for s in merged_services if s["service_type"] == "gas_92"), None)
+        nearest_charger = next((s for s in merged_services if s["service_type"] == "ev_charger"), None)
+        nearest_hospital = next((s for s in merged_services if s["service_type"] == "hospital"), None)
+        nearest_hotel = next((s for s in merged_services if s["service_type"] == "oxygen_hotel"), None)
+        return {
+            "cruise_mode": True,
+            "current_section": "自由巡航",
+            "destination_name": "自由巡航",
+            "estimated_altitude_m": round(current_alt_m) if current_alt_m > 0 else 0.0,
+            "dist_to_lhasa_km": 0.0,
+            "nearest": None,
+            "ahead": [],
+            "nearest_gas": nearest_gas,
+            "nearest_charger": nearest_charger,
+            "nearest_hospital": nearest_hospital,
+            "nearest_oxygen_hotel": nearest_hotel,
+            "corridor_offset_km": 0.0,
+            "route_progress_pct": 0.0,
+            "off_route": False,
+            "off_route_hint": "",
+            "no_photo_zone": False,
+            "daylight_window": {},
+        }
 
     def _connect(self) -> sqlite3.Connection:
         return connect_memory_db(self.db_path)
@@ -149,6 +191,8 @@ class RoadbookRepository:
         根据当前实时 GPS 经纬度，快速定位当前所处 G318 区间、最近节点、前方即将到达的 3 个里程碑与最近加油站/医院。
         全程纯本地 SQLite 计算，耗时 < 2ms，100% 离线可用。
         """
+        if self.route_mode == "cruise":
+            return self._build_cruise_route_context(lat, lng, current_alt_m)
         with self._connect() as conn:
             rows = []
             if self.route_mode == "custom":
@@ -319,6 +363,7 @@ class RoadbookRepository:
         )
 
         return {
+            "cruise_mode": False,
             "current_section": nearest.section_name,
             "destination_name": self.destination_name,
             "estimated_altitude_m": effective_alt,
@@ -358,7 +403,7 @@ class RoadbookRepository:
         results: list[dict[str, Any]] = []
 
         with self._connect() as conn:
-            if category in ("all", "pass", "town", "city", "viewpoint", "tunnel", "bridge"):
+            if self.route_mode != "cruise" and category in ("all", "pass", "town", "city", "viewpoint", "tunnel", "bridge"):
                 rows = []
                 if self.route_mode == "custom":
                     try:

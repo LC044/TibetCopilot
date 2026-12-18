@@ -516,7 +516,10 @@ class TripManager:
                     "started_date": str(d.get("started_date") or ""),
                     "trip_title": str(d.get("trip_title") or d["trip_id"]),
                     "origin_name": str(d.get("origin_name") or "起点"),
-                    "destination_name": str(d.get("destination_name") or "终点"),
+                    "destination_name": str(
+                        d.get("destination_name")
+                        or ("自由巡航" if str(d.get("route_mode") or "") == "cruise" else "终点")
+                    ),
                     "vehicle_name": str(d.get("vehicle_nickname") or "自驾座驾"),
                     "route_mode": str(d.get("route_mode") or "custom"),
                     "proactivity_level": str(d.get("proactivity_level") or "standard_buddy"),
@@ -535,11 +538,31 @@ class TripManager:
         started_date: str | None = None,
         custom_persona_prompt: str = "",
         custom_guide_doc: str = "",
+        route_mode: str = "",
     ) -> dict[str, Any]:
         date_tag = time.strftime("%Y%m%d")
         new_tid = f"trip_{date_tag}_{uuid.uuid4().hex[:6]}"
         ensure_agent_v2_schema(self.db_path, new_tid)
         dep_date = (started_date or time.strftime("%Y-%m-%d")).strip()
+        # 自由巡航模式：无固定目的地、不生成规划路线与里程碑，纯靠实时 GPS 自由驾驶
+        if route_mode == "cruise" or template_id == "cruise":
+            self.update_trip_profile(
+                new_tid,
+                {
+                    "current_day": 1,
+                    "started_date": dep_date,
+                    "trip_title": trip_title.strip() or "自由巡航",
+                    "origin_name": origin_name.strip() or "当前位置",
+                    "destination_name": "自由巡航",
+                    "vehicle_name": vehicle_name.strip() or "我的自驾座驾",
+                    "route_mode": "cruise",
+                    "route_summary": "无固定目的地，随性自由巡航，跟着心情开车溜达",
+                    "custom_persona_prompt": custom_persona_prompt,
+                    "custom_guide_doc": custom_guide_doc,
+                },
+            )
+            self.set_active_trip_id(new_tid)
+            return self.get_trip_profile(new_tid)
         self.update_trip_profile(
             new_tid,
             {
@@ -591,6 +614,9 @@ class TripManager:
         tl_sec = 20 if tl_interval is None else max(0, min(3600, int(tl_interval)))
         gps_dense = float(meta.get("gps_dense_interval_sec") or 2.5)
         gps_dense = max(1.0, min(30.0, gps_dense))
+        raw_route_mode = str(meta.get("route_mode") or "preset_g318").strip()
+        route_mode = raw_route_mode if raw_route_mode in ("preset_g318", "custom", "cruise") else "custom"
+        is_cruise = route_mode == "cruise"
 
         return {
             "trip_id": trip_id,
@@ -598,11 +624,12 @@ class TripManager:
             "started_date": str(meta.get("started_date") or time.strftime("%Y-%m-%d")),
             "last_rollover_date": str(meta.get("last_rollover_date") or time.strftime("%Y-%m-%d")),
             "auto_day_rollover": bool(int(meta.get("auto_day_rollover", 1))),
-            "trip_title": str(meta.get("trip_title") or "西安自驾川藏南线 G318 至拉萨"),
-            "origin_name": str(meta.get("origin_name") or "西安"),
-            "destination_name": str(meta.get("destination_name") or "拉萨"),
+            "trip_title": str(meta.get("trip_title") or ("自由巡航" if is_cruise else "西安自驾川藏南线 G318 至拉萨")),
+            "origin_name": str(meta.get("origin_name") or ("当前位置" if is_cruise else "西安")),
+            "destination_name": str(meta.get("destination_name") or ("自由巡航" if is_cruise else "拉萨")),
             "vehicle_name": str(meta.get("vehicle_nickname") or "捷途旅行者 2.0T"),
-            "route_mode": str(meta.get("route_mode") or "preset_g318"),
+            "route_mode": route_mode,
+            "is_cruise_mode": is_cruise,
             "route_summary": str(
                 meta.get("route_summary") or "从西安出发经秦岭、汉中、成都，沿川藏南线G318经康定、理塘、林芝抵达拉萨"
             ),
@@ -642,6 +669,14 @@ class TripManager:
             patch.get("vehicle_name") if patch.get("vehicle_name") is not None else cur["vehicle_name"]
         ).strip()
         route_mode = str(patch.get("route_mode") or cur["route_mode"]).strip()
+        if route_mode not in ("preset_g318", "custom", "cruise"):
+            route_mode = cur["route_mode"]
+        if route_mode == "cruise":
+            dest_name = "自由巡航"
+            if not origin_name:
+                origin_name = "当前位置"
+        elif dest_name in ("", "自由巡航"):
+            dest_name = "终点"
         route_summary = str(
             patch.get("route_summary") if patch.get("route_summary") is not None else cur["route_summary"]
         ).strip()
@@ -977,6 +1012,8 @@ class TripManager:
         ensure_agent_v2_schema(self.db_path, trip_id)
         prof = self.get_trip_profile(trip_id)
         if nodes is None:
+            if prof["route_mode"] == "cruise":
+                return {"polyline": [], "total_road_km": 0.0, "total_duration_min": 0, "source": "cruise_no_route"}
             if prof["route_mode"] == "custom" and prof["custom_milestones"]:
                 nodes = prof["custom_milestones"]
             else:
@@ -1146,8 +1183,17 @@ class TripManager:
 
     async def prefetch_trip_corridor(self, trip_id: str) -> dict[str, Any]:
         """出发前一键预缓存本路线沿途 30km 走廊离线补给包（加油站/快充站/医院/修车厂 + 沿途 24h 天气）。"""
-        geom = await self.compute_and_cache_driving_route(trip_id)
         prof = self.get_trip_profile(trip_id)
+        if prof["route_mode"] == "cruise":
+            return {
+                "trip_id": trip_id,
+                "route_mode": "cruise",
+                "total_pois": 0,
+                "amap_online_pois": 0,
+                "weather_cities_cached": 0,
+                "note": "自由巡航模式无规划路线走廊，无需预缓存沿途补给包",
+            }
+        geom = await self.compute_and_cache_driving_route(trip_id)
         if prof["route_mode"] == "custom" and prof["custom_milestones"]:
             nodes = prof["custom_milestones"]
         else:
@@ -1571,7 +1617,9 @@ class TripManager:
         with connect_memory_db(self.db_path) as conn:
             # 1. 规划路网骨架节点 (用于离线矢量地图底图连线与地标锚点)
             route_rows = []
-            if prof["route_mode"] == "custom":
+            if prof["route_mode"] == "cruise":
+                route_rows = []
+            elif prof["route_mode"] == "custom":
                 route_rows = conn.execute(
                     """
                     SELECT id, route_order, name, category, section_name, lat, lng,
@@ -1582,7 +1630,7 @@ class TripManager:
                     """,
                     (trip_id,),
                 ).fetchall()
-            if not route_rows:
+            if not route_rows and prof["route_mode"] != "cruise":
                 try:
                     all_ms = conn.execute(
                         """

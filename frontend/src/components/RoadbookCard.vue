@@ -14,6 +14,7 @@ const props = defineProps<{
   offRouteHint?: string
   noPhotoZone?: boolean
   daylightWindow?: DaylightWindowSummary | null
+  cruiseMode?: boolean
 }>()
 
 const showDetail = ref(false)
@@ -124,8 +125,17 @@ const compactDaylight = computed(() => {
       <span>{{ stripEmoji(daylightWindow?.hud_badge) || compactDaylight.text }}</span>
     </div>
 
-    <!-- 2. 主视觉：高速路牌式超大字前方地标与距离（纵向居中舒展） -->
-    <div v-if="primaryTarget" class="highway-sign">
+    <!-- 2. 主视觉：自由巡航态 / 高速路牌式超大字前方地标与距离（纵向居中舒展） -->
+    <div v-if="cruiseMode" class="cruise-banner">
+      <div class="cb-icon">
+        <HudIcon name="compass" :size="26" />
+      </div>
+      <div class="cb-text">
+        <strong>自由巡航中 · 无固定目的地</strong>
+        <span>跟着心情随便开，想停就停、想拐就拐；语音伴聊、看景观察哨、手账与轨迹记录照常在线，想定去处直接说一声即可规划路线</span>
+      </div>
+    </div>
+    <div v-else-if="primaryTarget" class="highway-sign">
       <div class="hs-left">
         <div class="hs-name">{{ primaryTarget.name }}</div>
         <div class="hs-meta tabular-nums">
@@ -143,7 +153,7 @@ const compactDaylight = computed(() => {
     </div>
 
     <!-- 3. 图形化前方三站进度轴（利用中部空间直观呈现连续节点阶梯，零长句负担） -->
-    <div v-if="upcomingChain.length > 1" class="waypoint-rail tabular-nums">
+    <div v-if="!cruiseMode && upcomingChain.length > 1" class="waypoint-rail tabular-nums">
       <div
         v-for="(node, idx) in upcomingChain"
         :key="node.id"
@@ -350,6 +360,51 @@ const compactDaylight = computed(() => {
   background: rgba(239, 68, 68, 0.22);
   border: 1px solid rgba(248, 113, 113, 0.62);
   color: #fecaca;
+}
+
+/* 自由巡航无目的地态 */
+.cruise-banner {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  background: var(--bg-panel-elevated);
+  border-radius: 15px;
+  padding: 18px 22px;
+  border-left: 4px solid #2dd4bf;
+}
+
+.cb-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: rgba(45, 212, 191, 0.14);
+  border: 1px solid rgba(45, 212, 191, 0.36);
+  color: #5eead4;
+}
+
+.cb-text {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cb-text strong {
+  font-size: 22px;
+  font-weight: 900;
+  color: #f8fafc;
+  letter-spacing: 0.2px;
+}
+
+.cb-text span {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #94a3b8;
 }
 
 /* 高速绿牌/暗黑 HUD 核心区 */

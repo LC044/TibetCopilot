@@ -37,6 +37,19 @@ AVATAR_WAKE_WORDS: dict[str, list[str]] = {
 
 DEFAULT_CUSTOM_WAKE_WORDS: list[str] = ["小爱同学", "小豆同学"]
 
+
+def derive_name_wake_phrases(name: str) -> list[str]:
+    """由用户自定义的助手名字派生离线 KWS 唤醒词（与 brain.companion_identity.derive_name_wake_words 保持同规则）。"""
+    nm = str(name or "").strip()
+    if not nm:
+        return []
+    if nm.isascii():
+        low = nm.lower()
+        return [f"hey {low}", f"hi {low}"]
+    if len(nm) <= 4:
+        return [f"{nm}{nm}", f"你好{nm}"]
+    return [f"你好{nm}", nm]
+
 SENSITIVITY_PRESETS: dict[str, tuple[float, float]] = {
     "high": (2.0, 0.15),      # 灵敏：适合远场平板自带麦或高速大风噪
     "standard": (1.6, 0.20),  # 标准（默认推荐）：兼顾唤醒率与车内聊天防误触
@@ -160,6 +173,8 @@ class WakeWordKWSManager:
 
         self._active_avatar_id: str = "hiyori"
         self._force_moss: bool = False
+        # 用户为副驾自定义的名字（非空时角色联动唤醒词自动改为按名字派生，如「小满」->「小满小满 / 你好小满」）
+        self._custom_name: str = ""
 
         self.kws_ready: bool = False
         self._spotter: Any = None
@@ -290,31 +305,48 @@ class WakeWordKWSManager:
         self._recompile_keywords()
         return self.kws_ready
 
-    def sync_avatar_context(self, avatar_id: str, force_moss: bool = False) -> None:
-        """当副驾切换角色或进入 MOSS 模式时，毫秒级动态同步角色专属唤醒词图。"""
+    def sync_avatar_context(self, avatar_id: str, force_moss: bool = False, custom_name: str = "") -> None:
+        """当副驾切换角色 / 进入 MOSS 模式 / 自定义改名时，毫秒级动态同步唤醒词图（热重编译，无需重启）。"""
         aid = (avatar_id or "hiyori").strip()
         moss = bool(force_moss or aid == "moss_core")
-        if aid == self._active_avatar_id and moss == self._force_moss and self._active_keywords:
+        cname = display_wake_phrase((custom_name or "").strip()) if custom_name else ""
+        if (
+            aid == self._active_avatar_id
+            and moss == self._force_moss
+            and cname == self._custom_name
+            and self._active_keywords
+        ):
             return
         self._active_avatar_id = aid
         self._force_moss = moss
+        self._custom_name = cname
         self._recompile_keywords()
+
+    def _default_role_phrases(self) -> list[str]:
+        """当前角色默认唤醒词：自定义助手名优先；否则按角色/MOSS 模式派生。"""
+        if self._custom_name:
+            return derive_name_wake_phrases(self._custom_name)
+        phrases: list[str] = []
+        if self._force_moss:
+            phrases.extend(AVATAR_WAKE_WORDS["moss_core"])
+        for w in AVATAR_WAKE_WORDS.get(self._active_avatar_id, AVATAR_WAKE_WORDS["hiyori"]):
+            if w not in phrases:
+                phrases.append(w)
+        return phrases or ["小豆小豆", "你好小豆"]
 
     def _collect_candidate_phrases(self) -> list[str]:
         phrases: list[str] = []
         if self.follow_avatar:
-            if self._force_moss:
-                phrases.extend(AVATAR_WAKE_WORDS["moss_core"])
-            avatar_words = AVATAR_WAKE_WORDS.get(self._active_avatar_id, AVATAR_WAKE_WORDS["hiyori"])
-            for w in avatar_words:
-                if w not in phrases:
-                    phrases.append(w)
+            for w in self._default_role_phrases():
+                disp = display_wake_phrase(w)
+                if disp and disp not in phrases:
+                    phrases.append(disp)
         for cw in self.custom_keywords:
             disp = display_wake_phrase(cw)
             if disp and disp not in phrases:
                 phrases.append(disp)
         if not phrases:
-            phrases = list(AVATAR_WAKE_WORDS.get(self._active_avatar_id, ["小豆小豆", "你好小豆"]))
+            phrases = list(self._default_role_phrases())
         return phrases
 
     def _recompile_keywords(self) -> None:
@@ -365,7 +397,7 @@ class WakeWordKWSManager:
 
         # 若用户填的全是生僻 OOV 英文词导致全部落空，保底挂载当前角色默认中文唤醒词防死锁
         if not inline_entries:
-            fallback = AVATAR_WAKE_WORDS.get(self._active_avatar_id, ["小豆小豆", "你好小豆"])
+            fallback = self._default_role_phrases()
             for phrase in fallback:
                 norm = normalize_wake_phrase_for_tokenizer(phrase)
                 try:
@@ -506,7 +538,11 @@ class WakeWordKWSManager:
             "sensitivity": self.sensitivity,
             "custom_keywords": list(self.custom_keywords),
             "active_keywords": list(self._active_keywords),
-            "primary_keyword": self._active_keywords[0] if self._active_keywords else "小豆小豆",
+            "primary_keyword": (
+                self._active_keywords[0]
+                if self._active_keywords
+                else (self._default_role_phrases()[0] if self._default_role_phrases() else "小豆小豆")
+            ),
             "invalid_keywords": list(self._invalid_keywords),
             "last_woken_keyword": self._last_woken_keyword,
         }

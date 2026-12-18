@@ -109,6 +109,7 @@ export interface TripProfileSummary {
   current_day: number
   auto_day_rollover: boolean
   route_mode: string
+  is_cruise_mode?: boolean
   route_summary: string
   proactivity_level: 'quiet_guard' | 'standard_buddy' | 'lively_bestie'
   timelapse_interval_sec: number
@@ -237,12 +238,25 @@ export function useCopilotWs() {
   const voicePreset = ref<'xiaoyi' | 'xiaoxiao' | 'xiaoni' | 'yunxi' | 'yunjian' | 'moss'>('xiaoyi')
   const autoMossHazard = ref(false)
   const mossTakeoverActive = ref(false)
+  // 伴侣身份视图（后端 resolve_identity 统一下发，热更新）
+  const companionIdentity = reactive({
+    assistant_name: '小豆',
+    custom_assistant_name: '',
+    driver_address: '',
+    custom_driver_address: '',
+    driver_address_mode: 'rare' as 'rare' | 'often',
+    assistant_self_ref: 'first_person',
+    assistant_self_ref_mode: 'auto',
+    moss_mode: false,
+    display_name: '小豆',
+    wake_words: [] as string[],
+  })
   const pendingGesture = ref<{ kind: 'greeting' | 'special'; seq: number } | null>(null)
   const toolActionBadge = ref<string>('')
   let gestureSeq = 0
   let toolBadgeTimer = 0
 
-  const subtitle = ref('哈喽！我是小豆，今天坐你副驾陪你自在出发！沿途想改路线、设提醒、拍风景或记碎碎念随时喊我~')
+  const subtitle = ref('哈喽！今天坐你副驾陪你自在出发！沿途想改路线、设提醒、拍风景或记碎碎念随时喊我~')
   const userTranscript = ref('')
   const recallBadge = ref<RecallBadgeItem | null>(null)
 
@@ -326,6 +340,8 @@ export function useCopilotWs() {
   const climb30m = ref(0)
   const routeContext = reactive({
     current_section: '康定-新都桥(G318)',
+    destination_name: '拉萨',
+    cruise_mode: false,
     dist_to_lhasa_km: 1825,
     nearest: null as MilestoneItem | null,
     ahead: [] as MilestoneItem[],
@@ -368,6 +384,7 @@ export function useCopilotWs() {
     current_day: 1,
     auto_day_rollover: true,
     route_mode: 'preset_g318',
+    is_cruise_mode: false,
     route_summary: '',
     proactivity_level: 'standard_buddy',
     timelapse_interval_sec: 20,
@@ -1265,6 +1282,7 @@ export function useCopilotWs() {
         if (msg.preflight) preflight.value = msg.preflight
         if (msg.voiceprint) Object.assign(voiceprint, msg.voiceprint)
         if (msg.wakeword) Object.assign(wakeword, msg.wakeword)
+        if (msg.companion_identity) Object.assign(companionIdentity, msg.companion_identity)
         altitudeHistory.value = msg.altitude_history || []
         scenarios.value = msg.scenarios || {}
         break
@@ -1274,6 +1292,11 @@ export function useCopilotWs() {
         break
       }
       case 'wakeword_sync': {
+        if (msg.wakeword) Object.assign(wakeword, msg.wakeword)
+        break
+      }
+      case 'companion_identity_sync': {
+        if (msg.companion_identity) Object.assign(companionIdentity, msg.companion_identity)
         if (msg.wakeword) Object.assign(wakeword, msg.wakeword)
         break
       }
@@ -1332,6 +1355,9 @@ export function useCopilotWs() {
         }
         if (msg.wakeword) {
           Object.assign(wakeword, msg.wakeword)
+        }
+        if (msg.companion_identity) {
+          Object.assign(companionIdentity, msg.companion_identity)
         }
         if (msg.gesture === 'greeting' || msg.gesture === 'special') {
           gestureSeq += 1
@@ -1541,6 +1567,7 @@ export function useCopilotWs() {
     voicePreset,
     autoMossHazard,
     mossTakeoverActive,
+    companionIdentity,
     pendingGesture,
     toolActionBadge,
     subtitle,

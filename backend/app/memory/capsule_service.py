@@ -20,6 +20,16 @@ JOURNAL_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 
+_JOURNAL_CMD_TAIL = r"(帮我|给我|顺便)?(记一下|记一句|记录一下|记条随笔|随手记|留个言|打个卡)[：:，,\s]*"
+
+
+def _build_journal_prefix_re(assistant_names: tuple[str, ...] = ()) -> re.Pattern[str]:
+    """按当前副驾名字动态构建「随手记」命令头剥离正则（改名后新名字同样能被剥离，如“小满帮我记一下：”）。"""
+    names = [n for n in [*assistant_names, "小豆"] if n]
+    uniq = list(dict.fromkeys(names))
+    alt = "|".join(re.escape(n) for n in sorted(uniq, key=len, reverse=True))
+    return re.compile(rf"^(?:(?:{alt})[，,、\s]*)?{_JOURNAL_CMD_TAIL}", re.IGNORECASE)
+
 AUTO_TAG_RULES: dict[str, tuple[str, ...]] = {
     "日照金山": ("金山", "日照", "金光", "晚霞", "日出"),
     "雪山冰川": ("雪山", "冰川", "主峰", "雪线", "南迦巴瓦", "贡嘎", "雅拉"),
@@ -31,13 +41,14 @@ AUTO_TAG_RULES: dict[str, tuple[str, ...]] = {
 }
 
 
-def extract_verbatim_ramble(raw_utterance: str) -> str:
+def extract_verbatim_ramble(raw_utterance: str, assistant_names: tuple[str, ...] = ()) -> str:
     """
-    剥离纯命令头（如“小豆帮我记一下：”），100% 原汁原味保留车主真实的碎碎念措辞与情绪标点！
+    剥离纯命令头（如“小豆帮我记一下：”，也支持副驾自定义名字“小满帮我记一下：”），100% 原汁原味保留车主真实的碎碎念措辞与情绪标点！
     若整句话本身就是感慨（如“拍一下左边雪山，今天光线太绝了”），则完整保留原句。
     """
     cleaned = raw_utterance.strip()
-    stripped = JOURNAL_PREFIX_RE.sub("", cleaned).strip()
+    pattern = _build_journal_prefix_re(assistant_names) if assistant_names else JOURNAL_PREFIX_RE
+    stripped = pattern.sub("", cleaned).strip()
     return stripped if len(stripped) >= 3 else cleaned
 
 
@@ -66,6 +77,14 @@ class CapsuleService:
         self.db_path = db_path
         self.trip_id = trip_id
         self.journals_dir = journals_dir
+        # 当前副驾名字（由主控热同步，用于剥离“XX帮我记一下”命令头与手账导出署名）
+        self.assistant_name: str = "小豆"
+        self._assistant_names: tuple[str, ...] = ()
+
+    def set_assistant_name(self, name: str) -> None:
+        nm = str(name or "").strip() or "小豆"
+        self.assistant_name = nm
+        self._assistant_names = (nm,) if nm != "小豆" else ()
 
     def create_capsule(
         self,
@@ -85,7 +104,11 @@ class CapsuleService:
         custom_tags: list[str] | None = None,
         importance: int | None = None,
     ) -> dict[str, Any]:
-        verbatim = extract_verbatim_ramble(user_raw_text) if source_mode == "explicit_journal" else user_raw_text.strip()
+        verbatim = (
+            extract_verbatim_ramble(user_raw_text, self._assistant_names)
+            if source_mode == "explicit_journal"
+            else user_raw_text.strip()
+        )
         auto_tags, mood = infer_tags_and_mood(verbatim or ai_reflection, voice_emotion=voice_emotion)
         merged_tags = list(dict.fromkeys([*(custom_tags or []), *auto_tags]))
         if source_mode == "explicit_journal" and "随手记" not in merged_tags:
@@ -175,7 +198,7 @@ class CapsuleService:
             return None
 
         clean_extra = re.sub(r"^(哦对|对了|还有|再补一句|另外|顺便把)[，,：:\s]*", "", extra_user_text.strip()).strip()
-        clean_extra = extract_verbatim_ramble(clean_extra)
+        clean_extra = extract_verbatim_ramble(clean_extra, self._assistant_names)
         old_raw = existing.get("user_raw_text") or ""
         merged_raw = f"{old_raw} ｜ 补充：{clean_extra}" if old_raw else clean_extra
 
@@ -362,7 +385,7 @@ class CapsuleService:
                 if cap["user_raw_text"]:
                     lines.append(f"- **车主原话碎碎念**：「{cap['user_raw_text']}」")
                 if cap["ai_reflection"]:
-                    lines.append(f"- **副驾小豆回应**：{cap['ai_reflection']}")
+                    lines.append(f"- **副驾{self.assistant_name}回应**：{cap['ai_reflection']}")
                 if cap["voice_clip_path"]:
                     lines.append(f"- **原声切片留存**：`{cap['voice_clip_path']}`")
                 for m in media_by_cid.get(cap["id"], []):

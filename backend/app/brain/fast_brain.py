@@ -64,7 +64,7 @@ TOOL_INTENT_TRIGGER_RE = re.compile(
     r"天气|气温|几度|多少度|冷不冷|热不热|起雾|下雨|下雪|暴雪|刮风|在哪|位置|什么路|哪条街|实况|"
     r"日落|天黑|日出|天亮|日照金山|黄金光线|夜路|摸黑|夜翻|来得及|来不来得及|赶到|赶去|住哪|落脚|过夜|好睡|"
     r"加油|油站|油箱|见底|没油|亏电|没电|表显|92|95|柴油|充电|快充|超充|补能|医院|卫生院|诊所|吸氧|酒店|宾馆|民宿|客栈|住宿|吃饭|餐馆|面馆|火锅|修车|救援|服务区|附近|周边|哪有|哪里有|多远|"
-    r"记住|记下|别忘|外号|起名|取名|不喝|不吃|习惯|偏好|"
+    r"记住|记下|别忘|外号|起名|取名|改名|起个名|名字|称呼|自称|怎么称呼|叫你|喊你|不喝|不吃|习惯|偏好|"
     r"规划|路线|行程|改道|改去|绕道|绕开|绕行|改走|换条路|折返|偏航|不去|先去|再去|顺道|拐去|途经|目的地|接下来去|"
     r"提醒|叫我|闹钟|倒计时|分钟后|小时后|点半|到点|到了.*告诉我|还有.*公里|海拔.*提醒|海拔.*告诉|"
     r"时间轴|回溯|翻一下|查一下|上午|早上|中午|下午|刚才|刚刚|那会儿|几点|原话|拍到了啥|聊了啥|"
@@ -334,6 +334,10 @@ class FastBrain:
         male_buddy_mode: bool = False,
         personality: str = "lively_cute",
         character_name: str = "",
+        assistant_name: str = "",
+        driver_address: str = "",
+        driver_address_mode: str = "rare",
+        assistant_self_ref: str = "auto",
         prompt_state_getter: Callable[[], dict[str, Any]] | None = None,
     ) -> AsyncIterator[tuple[str, str]]:
         """
@@ -357,6 +361,10 @@ class FastBrain:
                     male_buddy_mode=bool(st.get("male_buddy_mode", male_buddy_mode)),
                     personality=str(st.get("personality", personality)),
                     character_name=str(st.get("character_name", character_name)),
+                    assistant_name=str(st.get("assistant_name", assistant_name)),
+                    driver_address=str(st.get("driver_address", driver_address)),
+                    driver_address_mode=str(st.get("driver_address_mode", driver_address_mode)),
+                    assistant_self_ref=str(st.get("assistant_self_ref", assistant_self_ref)),
                     rich_context=rich_flag,
                     trip_profile=st.get("trip_profile"),
                     guide_snippets=str(st.get("guide_snippets") or ""),
@@ -369,6 +377,10 @@ class FastBrain:
                 male_buddy_mode=male_buddy_mode,
                 personality=personality,
                 character_name=character_name,
+                assistant_name=assistant_name,
+                driver_address=driver_address,
+                driver_address_mode=driver_address_mode,
+                assistant_self_ref=assistant_self_ref,
                 rich_context=rich_flag,
             )
 

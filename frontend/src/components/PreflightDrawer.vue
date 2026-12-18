@@ -102,6 +102,7 @@ interface TripListEntry {
   current_day: number
   started_date: string
   vehicle_name: string
+  route_mode?: string
 }
 
 interface RouteTemplateItem {
@@ -126,7 +127,21 @@ const newTripForm = reactive({
   destination_name: '敦煌',
   vehicle_name: '我的自驾座驾',
   template_id: '',
+  route_mode: 'route' as 'route' | 'cruise',
 })
+
+function setTripFormCruise(cruise: boolean) {
+  if (cruise) {
+    tripForm.route_mode = 'cruise'
+    tripForm.destination_name = '自由巡航'
+    if (!tripForm.origin_name) tripForm.origin_name = '当前位置'
+    if (!tripForm.route_summary) tripForm.route_summary = '无固定目的地，随性自由巡航'
+  } else if (tripForm.route_mode === 'cruise') {
+    tripForm.route_mode = 'custom'
+    tripForm.destination_name = ''
+    tripForm.route_summary = ''
+  }
+}
 
 const tripForm = reactive({
   trip_id: '',
@@ -156,6 +171,115 @@ const corridorPoiStats = reactive({
   total_pois: 0,
   amap_online_pois: 0,
 })
+
+// ==================== 副驾名字与对主驾的称呼（全局档案 · 修改后热生效） ====================
+const companionForm = reactive({
+  assistant_name: '',
+  driver_address: '',
+  driver_address_mode: 'rare' as 'rare' | 'often',
+  assistant_self_ref: 'auto' as 'auto' | 'first_person' | 'name' | 'third_person',
+})
+const companionIdentity = reactive({
+  assistant_name: '小豆',
+  custom_assistant_name: '',
+  driver_address: '',
+  custom_driver_address: '',
+  driver_address_mode: 'rare' as 'rare' | 'often',
+  assistant_self_ref: 'first_person',
+  assistant_self_ref_mode: 'auto',
+  moss_mode: false,
+  display_name: '小豆',
+  wake_words: [] as string[],
+})
+const savingCompanion = ref<boolean>(false)
+const companionBanner = ref<{ ok: boolean; msg: string } | null>(null)
+let companionBannerTimer = 0
+
+const companionNamePresets = ['小豆', '小满', '阿藏', 'Luna']
+const companionAddressPresets = ['老周', '车主', '哥', '老板']
+const companionSelfRefOptions: Array<{ id: 'auto' | 'first_person' | 'name' | 'third_person'; label: string }> = [
+  { id: 'auto', label: '跟随人设' },
+  { id: 'first_person', label: '用“我”' },
+  { id: 'name', label: '用名字' },
+  { id: 'third_person', label: '第三人称' },
+]
+
+const companionPreview = computed(() => {
+  const name = (companionForm.assistant_name || '').trim() || (companionIdentity.moss_mode ? 'MOSS' : '小豆')
+  const addr = (companionForm.driver_address || '').trim()
+  return addr
+    ? `${name}：${addr}，前面就是折多山垭口啦，慢点开～`
+    : `${name}：前面就是折多山垭口啦，慢点开～`
+})
+
+function applyCompanionPayload(data: any) {
+  if (data?.profile) {
+    companionForm.assistant_name = data.profile.assistant_name || ''
+    companionForm.driver_address = data.profile.driver_address || ''
+    companionForm.driver_address_mode = data.profile.driver_address_mode === 'often' ? 'often' : 'rare'
+    const sr = data.profile.assistant_self_ref
+    companionForm.assistant_self_ref = ['auto', 'first_person', 'name', 'third_person'].includes(sr) ? sr : 'auto'
+  }
+  if (data?.companion_identity) Object.assign(companionIdentity, data.companion_identity)
+}
+
+function showCompanionBanner(ok: boolean, msg: string) {
+  companionBanner.value = { ok, msg }
+  if (companionBannerTimer) clearTimeout(companionBannerTimer)
+  companionBannerTimer = window.setTimeout(
+    () => {
+      companionBanner.value = null
+    },
+    ok ? 4200 : 8000,
+  )
+}
+
+async function fetchCompanionProfile() {
+  try {
+    const res = await fetch('/api/companion/profile')
+    const ct = res.headers.get('content-type') || ''
+    if (res.ok && ct.includes('application/json')) applyCompanionPayload(await res.json())
+  } catch {}
+}
+
+async function saveCompanionProfile(silent = false): Promise<boolean> {
+  savingCompanion.value = true
+  if (!silent) companionBanner.value = null
+  try {
+    const res = await fetch('/api/companion/profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...companionForm }),
+    })
+    const ct = res.headers.get('content-type') || ''
+    if (!ct.includes('application/json')) {
+      showCompanionBanner(false, '后端服务尚未加载身份设置接口（可能仍运行着改动前的旧进程），请重启后端服务后再试')
+      return false
+    }
+    const data = await res.json()
+    if (data.ok) {
+      applyCompanionPayload(data)
+      if (!silent) {
+        const idn = data.companion_identity || companionIdentity
+        const addrPart = idn.custom_driver_address ? ` · 称呼你「${idn.custom_driver_address}」` : ''
+        const wakePart = idn.wake_words && idn.wake_words.length ? ` · 唤醒词「${idn.wake_words[0]}」` : ''
+        showCompanionBanner(true, `已热生效：副驾名「${idn.assistant_name}」${addrPart}${wakePart}，无需重启`)
+      }
+      emit('tripUpdated')
+      return true
+    }
+    showCompanionBanner(
+      false,
+      data.message || (data.errors || []).join('；') || '保存失败：助手名需 2~8 个字，称呼 1~6 个字',
+    )
+    return false
+  } catch {
+    showCompanionBanner(false, '身份设置保存请求异常')
+    return false
+  } finally {
+    savingCompanion.value = false
+  }
+}
 
 const archiveInfo = reactive({
   effective_archive_dir: 'data/trips',
@@ -250,7 +374,18 @@ async function saveTripProfile() {
     const data = await res.json()
     if (data.ok) {
       applyTripProfilePayload(data)
-      tripBanner.value = { ok: true, msg: '旅程档案、攻略偏好与黑匣子配置已保存生效' }
+      const companionOk = await saveCompanionProfile(true)
+      if (companionOk) {
+        tripBanner.value = {
+          ok: true,
+          msg: `旅程档案、攻略偏好与黑匣子配置已保存生效 · 副驾名「${companionIdentity.assistant_name}」同步热生效`,
+        }
+      } else {
+        tripBanner.value = {
+          ok: false,
+          msg: '旅程档案已保存，但副驾名字/称呼未通过校验，请到「偏好与攻略」页查看原因',
+        }
+      }
       emit('tripUpdated')
       setTimeout(() => {
         if (tripBanner.value?.ok) tripBanner.value = null
@@ -284,25 +419,36 @@ async function switchActiveTrip(tid: string) {
 }
 
 async function submitCreateTrip() {
+  const isCruise = newTripForm.route_mode === 'cruise'
+  const payload = {
+    trip_title:
+      newTripForm.trip_title ||
+      (isCruise ? '自由巡航' : `${newTripForm.origin_name}自驾至${newTripForm.destination_name}`),
+    origin_name: newTripForm.origin_name,
+    destination_name: isCruise ? '自由巡航' : newTripForm.destination_name,
+    vehicle_name: newTripForm.vehicle_name,
+    template_id: isCruise ? '' : newTripForm.template_id,
+    route_mode: isCruise ? 'cruise' : '',
+  }
   try {
     const res = await fetch('/api/trips/create', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        trip_title: newTripForm.trip_title || `${newTripForm.origin_name}自驾至${newTripForm.destination_name}`,
-        origin_name: newTripForm.origin_name,
-        destination_name: newTripForm.destination_name,
-        vehicle_name: newTripForm.vehicle_name,
-        template_id: newTripForm.template_id,
-      }),
+      body: JSON.stringify(payload),
     })
     const data = await res.json()
     if (data.ok) {
       showCreateTripForm.value = false
       newTripForm.trip_title = ''
+      newTripForm.route_mode = 'route'
       applyTripProfilePayload(data)
       await fetchTripsData()
-      tripBanner.value = { ok: true, msg: `已创建并激活新旅程「${data.active_profile?.trip_title}」` }
+      tripBanner.value = {
+        ok: true,
+        msg: isCruise
+          ? `已创建并激活自由巡航「${data.active_profile?.trip_title}」，没有目的地，随意开`
+          : `已创建并激活新旅程「${data.active_profile?.trip_title}」`,
+      }
       emit('tripUpdated')
     }
   } catch {}
@@ -1408,6 +1554,7 @@ async function testAmapKey() {
 
 onMounted(() => {
   void fetchTripsData()
+  void fetchCompanionProfile()
   void fetchLlmConfig()
   void fetchEnginesConfig()
   void fetchVocabData()
@@ -1419,6 +1566,7 @@ onUnmounted(() => {
     activePreviewAudio.pause()
     activePreviewAudio = null
   }
+  if (companionBannerTimer) clearTimeout(companionBannerTimer)
   window.removeEventListener('keydown', handleKeydown)
 })
 </script>
@@ -1433,7 +1581,9 @@ onUnmounted(() => {
             <HudIcon name="settings" :size="18" class="brand-icon" />
             <div>
               <div class="brand-title">座舱设置中心</div>
-              <div class="brand-sub">{{ tripForm.origin_name }} → {{ tripForm.destination_name }}</div>
+              <div class="brand-sub">
+                {{ tripForm.route_mode === 'cruise' ? '自由巡航 · 无固定目的地' : `${tripForm.origin_name} → ${tripForm.destination_name}` }}
+              </div>
             </div>
           </div>
 
@@ -1561,6 +1711,14 @@ onUnmounted(() => {
             <HudIcon :name="vocabBanner.ok ? 'check' : 'alert'" :size="15" />
             <span>{{ vocabBanner.msg }}</span>
           </div>
+          <div
+            v-if="activeSection === 'persona' && companionBanner"
+            class="toast-banner"
+            :class="{ err: !companionBanner.ok }"
+          >
+            <HudIcon :name="companionBanner.ok ? 'check' : 'alert'" :size="15" />
+            <span>{{ stripEmoji(companionBanner.msg) }}</span>
+          </div>
 
           <div class="main-scroll">
             <!-- ==================== 分页 1: 旅程与路线 ==================== -->
@@ -1592,35 +1750,76 @@ onUnmounted(() => {
                     @click="switchActiveTrip(t.trip_id)"
                   >
                     <HudIcon name="waypoint" :size="13" />
-                    <span>{{ t.origin_name }} → {{ t.destination_name }}</span>
+                    <span>{{ t.route_mode === 'cruise' ? '自由巡航 · 无固定目的地' : `${t.origin_name} → ${t.destination_name}` }}</span>
                     <small class="chip-day">D{{ t.current_day }}</small>
                   </button>
                 </div>
 
                 <!-- 内联新建旅程表单 -->
                 <div v-if="showCreateTripForm" class="sub-panel">
+                  <div class="setting-row">
+                    <div class="sr-text">
+                      <span class="sr-title">旅程模式</span>
+                      <span class="sr-desc">自由巡航：不设目的地，随性开车溜达，全靠实时 GPS 与语音陪伴</span>
+                    </div>
+                    <div class="segmented-bar">
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: newTripForm.route_mode === 'route' }"
+                        @click="newTripForm.route_mode = 'route'"
+                      >
+                        目的地自驾
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: newTripForm.route_mode === 'cruise' }"
+                        @click="newTripForm.route_mode = 'cruise'"
+                      >
+                        自由巡航
+                      </button>
+                    </div>
+                  </div>
                   <div class="form-grid two">
                     <label class="form-field">
                       <span>新旅程名称</span>
-                      <input v-model.trim="newTripForm.trip_title" type="text" placeholder="如：五一青甘大环线" />
+                      <input
+                        v-model.trim="newTripForm.trip_title"
+                        type="text"
+                        :placeholder="newTripForm.route_mode === 'cruise' ? '如：周末城市周边随便溜达' : '如：五一青甘大环线'"
+                      />
                     </label>
                     <label class="form-field">
                       <span>座驾车型</span>
                       <input v-model.trim="newTripForm.vehicle_name" type="text" placeholder="如：坦克300 / Model Y" />
                     </label>
                     <label class="form-field">
-                      <span>起点城市</span>
-                      <input v-model.trim="newTripForm.origin_name" type="text" placeholder="如：西宁" />
+                      <span>{{ newTripForm.route_mode === 'cruise' ? '出发地（可选）' : '起点城市' }}</span>
+                      <input
+                        v-model.trim="newTripForm.origin_name"
+                        type="text"
+                        :placeholder="newTripForm.route_mode === 'cruise' ? '如：西安（可不填）' : '如：西宁'"
+                      />
                     </label>
-                    <label class="form-field">
+                    <label v-if="newTripForm.route_mode !== 'cruise'" class="form-field">
                       <span>终点城市</span>
                       <input v-model.trim="newTripForm.destination_name" type="text" placeholder="如：敦煌" />
                     </label>
+                    <div v-else class="form-field">
+                      <span>目的地</span>
+                      <div class="cruise-mode-note">
+                        <HudIcon name="compass" :size="14" />
+                        <span>无固定目的地 · 自由巡航</span>
+                      </div>
+                    </div>
                   </div>
                   <div class="sub-panel-foot">
                     <button type="button" class="btn-primary" @click="submitCreateTrip">
                       <HudIcon name="check" :size="14" />
-                      <span>创建并切换至该旅程</span>
+                      <span>
+                        {{ newTripForm.route_mode === 'cruise' ? '创建并开始自由巡航' : '创建并切换至该旅程' }}
+                      </span>
                     </button>
                   </div>
                 </div>
@@ -1651,6 +1850,39 @@ onUnmounted(() => {
                   </div>
                 </div>
 
+                <div class="setting-row">
+                  <div class="sr-text">
+                    <span class="sr-title">驾驶模式</span>
+                    <span class="sr-desc">
+                      {{
+                        tripForm.route_mode === 'cruise'
+                          ? '自由巡航：无固定目的地，仪表显示实时航向，不播报距终点里程，也不会误报偏航'
+                          : '目的地自驾：按规划路线提供前方路书、距终点里程与补给预缓存'
+                      }}
+                    </span>
+                  </div>
+                  <div class="segmented-bar">
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      :class="{ active: tripForm.route_mode !== 'cruise' }"
+                      @click="setTripFormCruise(false)"
+                    >
+                      目的地自驾
+                    </button>
+                    <button
+                      type="button"
+                      class="seg-btn"
+                      :class="{ active: tripForm.route_mode === 'cruise' }"
+                      @click="setTripFormCruise(true)"
+                    >
+                      自由巡航
+                    </button>
+                  </div>
+                </div>
+
+                <div class="divider-line"></div>
+
                 <div class="form-grid two">
                   <label class="form-field">
                     <span>旅程标题</span>
@@ -1661,13 +1893,20 @@ onUnmounted(() => {
                     <input v-model.trim="tripForm.vehicle_name" type="text" placeholder="如：捷途旅行者 / 理想L7" />
                   </label>
                   <label class="form-field">
-                    <span>出发起点</span>
+                    <span>{{ tripForm.route_mode === 'cruise' ? '出发地（可选）' : '出发起点' }}</span>
                     <input v-model.trim="tripForm.origin_name" type="text" />
                   </label>
-                  <label class="form-field">
+                  <label v-if="tripForm.route_mode !== 'cruise'" class="form-field">
                     <span>目标终点</span>
                     <input v-model.trim="tripForm.destination_name" type="text" />
                   </label>
+                  <div v-else class="form-field">
+                    <span>目标终点</span>
+                    <div class="cruise-mode-note">
+                      <HudIcon name="compass" :size="14" />
+                      <span>无固定目的地 · 自由巡航</span>
+                    </div>
+                  </div>
                   <label class="form-field">
                     <span>出发日期</span>
                     <input v-model.trim="tripForm.started_date" type="date" />
@@ -1676,7 +1915,7 @@ onUnmounted(() => {
                     <span>当前行程天数 (Day)</span>
                     <input v-model.number="tripForm.current_day" type="number" min="1" max="60" />
                   </label>
-                  <label class="form-field full">
+                  <label v-if="tripForm.route_mode !== 'cruise'" class="form-field full">
                     <span>路线概览（注入副驾全局记忆背景）</span>
                     <input v-model.trim="tripForm.route_summary" type="text" />
                   </label>
@@ -1684,7 +1923,7 @@ onUnmounted(() => {
               </section>
 
               <!-- 分组 C: 沿途离线补给预缓存 -->
-              <section class="cfg-card row-card">
+              <section v-if="tripForm.route_mode !== 'cruise'" class="cfg-card row-card">
                 <div class="row-card-info">
                   <h3>沿途 30km 离线补给包预缓存</h3>
                   <p>
@@ -1708,6 +1947,133 @@ onUnmounted(() => {
 
             <!-- ==================== 分页 2: 偏好与攻略 ==================== -->
             <template v-else-if="activeSection === 'persona'">
+              <!-- 分组 0: 副驾名字与对主驾的称呼（全局档案 · 修改后热生效） -->
+              <section class="cfg-card">
+                <div class="cfg-card-head">
+                  <div>
+                    <h3>副驾名字与对你的称呼</h3>
+                    <p>全局生效、保存即热更新：同步系统提示词、离线唤醒词、语音纠偏词库、手账署名与 HUD 标题，无需重启</p>
+                  </div>
+                  <span class="pill-tag cyan">当前：{{ companionIdentity.assistant_name }}</span>
+                </div>
+
+                <div class="form-grid one">
+                  <div class="form-field">
+                    <div class="field-head-row">
+                      <span>给副驾起个名字（2~8 个字，留空恢复默认「小豆」/ MOSS）</span>
+                      <div class="inline-actions">
+                        <button
+                          v-for="preset in companionNamePresets"
+                          :key="preset"
+                          type="button"
+                          class="btn-ghost-sm"
+                          :class="{ active: companionForm.assistant_name === preset }"
+                          @click="companionForm.assistant_name = preset"
+                        >
+                          {{ preset }}
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      v-model.trim="companionForm.assistant_name"
+                      type="text"
+                      maxlength="8"
+                      placeholder="例如：小满、阿藏、Luna（不能含退下/闭嘴/静音等语音控制词）"
+                    />
+                  </div>
+
+                  <div class="form-field">
+                    <div class="field-head-row">
+                      <span>它怎么称呼你（1~6 个字，留空则自然用“你”）</span>
+                      <div class="inline-actions">
+                        <button
+                          v-for="preset in companionAddressPresets"
+                          :key="preset"
+                          type="button"
+                          class="btn-ghost-sm"
+                          :class="{ active: companionForm.driver_address === preset }"
+                          @click="companionForm.driver_address = preset"
+                        >
+                          {{ preset }}
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      v-model.trim="companionForm.driver_address"
+                      type="text"
+                      maxlength="6"
+                      placeholder="例如：老周、哥、老板（MOSS 模式下默认称呼「驾驶员」）"
+                    />
+                  </div>
+
+                  <div class="form-field">
+                    <div class="field-head-row">
+                      <span>称呼频率</span>
+                    </div>
+                    <div class="segmented-bar compact">
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: companionForm.driver_address_mode === 'rare' }"
+                        @click="companionForm.driver_address_mode = 'rare'"
+                      >
+                        偶尔叫一声
+                      </button>
+                      <button
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: companionForm.driver_address_mode === 'often' }"
+                        @click="companionForm.driver_address_mode = 'often'"
+                      >
+                        经常叫
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="form-field">
+                    <div class="field-head-row">
+                      <span>副驾怎么自称</span>
+                    </div>
+                    <div class="segmented-bar compact">
+                      <button
+                        v-for="opt in companionSelfRefOptions"
+                        :key="opt.id"
+                        type="button"
+                        class="seg-btn"
+                        :class="{ active: companionForm.assistant_self_ref === opt.id }"
+                        @click="companionForm.assistant_self_ref = opt.id"
+                      >
+                        {{ opt.label }}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="companion-preview-line">
+                  <span class="companion-preview-tag">热生效预览</span>
+                  <span class="companion-preview-text">{{ companionPreview }}</span>
+                </div>
+                <div v-if="companionIdentity.wake_words.length > 0" class="companion-wake-hint">
+                  当前离线唤醒词：
+                  <b v-for="w in companionIdentity.wake_words" :key="w">「{{ w }}」</b>
+                </div>
+                <div v-else-if="companionIdentity.moss_mode" class="companion-wake-hint">
+                  当前为 MOSS 模式：默认自称 MOSS、称呼「驾驶员」；自定义名字与称呼仍会优先生效。
+                </div>
+
+                <div class="companion-actions">
+                  <button
+                    type="button"
+                    class="btn-primary"
+                    :disabled="savingCompanion"
+                    @click="saveCompanionProfile(false)"
+                  >
+                    {{ savingCompanion ? '保存中…' : '保存并立即热生效' }}
+                  </button>
+                  <span class="companion-tip">也可以直接对副驾说「以后叫你小满」「叫我老周就行」</span>
+                </div>
+              </section>
+
               <!-- 分组 A: 行车陪伴行为开关 -->
               <section class="cfg-card">
                 <div class="cfg-card-head">
@@ -3811,6 +4177,20 @@ onUnmounted(() => {
   grid-column: 1 / -1;
 }
 
+.cruise-mode-note {
+  height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+  border-radius: 9px;
+  background: rgba(45, 212, 191, 0.1);
+  border: 1px dashed rgba(45, 212, 191, 0.38);
+  color: #5eead4;
+  font-size: 13px;
+  font-weight: 700;
+}
+
 .field-head-row {
   display: flex;
   justify-content: space-between;
@@ -4714,5 +5094,68 @@ onUnmounted(() => {
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+/* 副驾名字与对主驾称呼卡片 */
+.companion-preview-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: rgba(45, 212, 191, 0.08);
+  border: 1px solid rgba(45, 212, 191, 0.24);
+  font-size: 12.5px;
+  color: #ccfbf1;
+  line-height: 1.5;
+}
+
+.companion-preview-tag {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(45, 212, 191, 0.18);
+  border: 1px solid rgba(45, 212, 191, 0.4);
+  color: #5eead4;
+}
+
+.companion-preview-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.companion-wake-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #94a3b8;
+  line-height: 1.6;
+}
+
+.companion-wake-hint b {
+  color: #5eead4;
+  font-weight: 600;
+  margin-right: 2px;
+}
+
+.companion-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.companion-tip {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.inline-actions .btn-ghost-sm.active {
+  border-color: rgba(45, 212, 191, 0.55);
+  color: #99f6e4;
+  background: rgba(45, 212, 191, 0.12);
 }
 </style>

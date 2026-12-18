@@ -34,6 +34,7 @@ from .blackboard import WorldStateBlackboard
 from .diagnostics import build_preflight_report
 from .brain import (
     AttentionGatekeeper,
+    CompanionProfileStore,
     FastBrain,
     LLMRouterManager,
     ManeuverAndVisionScout,
@@ -41,6 +42,7 @@ from .brain import (
     SlowBrain,
     build_instant_filler,
     classify_turn_intent,
+    resolve_identity,
 )
 from .brain.cockpit_tools import AVATAR_CATALOG, PERSONALITY_CATALOG
 from .config import ROOT_DIR, settings
@@ -164,6 +166,7 @@ class TripCreateRequest(BaseModel):
     started_date: str | None = None
     custom_persona_prompt: str = ""
     custom_guide_doc: str = ""
+    route_mode: str = ""
 
 
 class TripSwitchRequest(BaseModel):
@@ -356,9 +359,12 @@ class CopilotOrchestrator:
 
         self.clients: set[WebSocket] = set()
         self.copilot_status: str = "idle"
-        self.active_avatar_id: str = "hiyori"
-        self.companion_personality: str = "lively_cute"
-        self.auto_moss_hazard: bool = False
+        # 伴侣身份档案全局持久化（助手名字 / 对主驾称呼 / 形象 / 性格 / 险段自动 MOSS），重启不丢
+        self.companion_store = CompanionProfileStore(self.companion_profile_path)
+        _cprof = self.companion_store.get()
+        self.active_avatar_id: str = str(_cprof.get("avatar_id") or "hiyori")
+        self.companion_personality: str = str(_cprof.get("personality") or "lively_cute")
+        self.auto_moss_hazard: bool = bool(_cprof.get("auto_moss_hazard", False))
         self._explicit_voice_set_in_turn: bool = False
         self._active_http_port: int = 8000
         self._startup_check_announced: bool = False
@@ -369,13 +375,51 @@ class CopilotOrchestrator:
         self._started: bool = False
         self._log_counter = 0
 
-        self._sync_wakeword_avatar_context()
         self._load_persisted_engine_settings()
+        self._sync_companion_runtime()
         self._sync_blackboard()
 
     @property
     def engine_settings_path(self) -> Path:
         return settings.trips_dir / "engine_settings.json"
+
+    @property
+    def companion_profile_path(self) -> Path:
+        return settings.trips_dir / "companion_profile.json"
+
+    def get_companion_identity(self, force_moss: bool = False) -> dict[str, Any]:
+        """全系统唯一的伴侣身份视图（助手名 / 对主驾称呼 / 自称方式 / 唤醒词 / MOSS 状态）。"""
+        return resolve_identity(
+            self.companion_store.get(),
+            avatar_id=self.active_avatar_id,
+            personality=self.companion_personality,
+            voice_preset=str(getattr(self.tts, "voice_preset", "") or ""),
+            force_moss=force_moss,
+        )
+
+    def _persist_companion_state(self) -> None:
+        """把当前形象 / 性格 / 险段自动 MOSS 状态回写 companion_profile.json。"""
+        self.companion_store.update(
+            {
+                "avatar_id": self.active_avatar_id,
+                "personality": self.companion_personality,
+                "auto_moss_hazard": bool(self.auto_moss_hazard),
+            }
+        )
+
+    def _sync_companion_runtime(self) -> dict[str, Any]:
+        """身份相关的热更新总入口（无需重启）：
+        唤醒词 KWS 重编译 + ASR 纠偏词库重索引 + 手账命令头/署名刷新。"""
+        ident = self.get_companion_identity()
+        custom_name = str(ident.get("custom_assistant_name") or "")
+        self.asr_vad.wakeword.sync_avatar_context(
+            self.active_avatar_id,
+            force_moss=bool(ident.get("moss_mode")),
+            custom_name=custom_name,
+        )
+        self.asr_vad.vocab.sync_companion_terms(custom_name)
+        self.capsules.set_assistant_name(str(ident.get("assistant_name") or "小豆"))
+        return ident
 
     @staticmethod
     def _mask_api_secret(raw: str) -> str:
@@ -518,7 +562,9 @@ class CopilotOrchestrator:
     def _sync_gps_active_route(self, activate: bool = False) -> dict[str, Any]:
         """将当前激活旅程的里程碑与规划折线同步编译进桌面仿真器 `active_route` 剧本。"""
         prof = self._cached_trip_profile
-        if prof["route_mode"] == "custom" and prof.get("custom_milestones"):
+        if prof["route_mode"] == "cruise":
+            nodes: list[dict[str, Any]] = []
+        elif prof["route_mode"] == "custom" and prof.get("custom_milestones"):
             nodes = prof["custom_milestones"]
         else:
             from .memory import connect_memory_db
@@ -533,7 +579,11 @@ class CopilotOrchestrator:
                 [str(n.get("name") or "") for n in nodes],
                 str(prof.get("vehicle_name") or ""),
             )
-        geom = self.trip_manager.get_cached_route_geometry(self.active_trip_id, fallback_nodes=nodes)
+        geom = (
+            {"polyline": []}
+            if prof["route_mode"] == "cruise"
+            else self.trip_manager.get_cached_route_geometry(self.active_trip_id, fallback_nodes=nodes)
+        )
         return self.gps.sync_active_route(
             trip_title=str(prof.get("trip_title") or ""),
             route_nodes=nodes,
@@ -546,6 +596,7 @@ class CopilotOrchestrator:
         self._cached_trip_profile = prof
         self.gatekeeper.proactivity_level = prof["proactivity_level"]
         self.blackboard.destination_name = prof["destination_name"]
+        self.blackboard.is_cruise_mode = prof.get("route_mode") == "cruise"
         self.roadbook.sync_trip_mode(prof["trip_id"], prof["route_mode"], prof["destination_name"])
         self._sync_gps_active_route(activate=False)
         return prof
@@ -661,6 +712,7 @@ class CopilotOrchestrator:
             "personality": self.companion_personality,
             "voice_preset": self.tts.voice_preset,
             "auto_moss_hazard": self.auto_moss_hazard,
+            "companion_identity": self.get_companion_identity(),
             "trip_profile": {
                 "trip_id": prof["trip_id"],
                 "trip_title": prof["trip_title"],
@@ -671,6 +723,7 @@ class CopilotOrchestrator:
                 "current_day": self.blackboard.trip_day,
                 "auto_day_rollover": prof["auto_day_rollover"],
                 "route_mode": prof["route_mode"],
+                "is_cruise_mode": prof["route_mode"] == "cruise",
                 "route_summary": prof["route_summary"],
                 "proactivity_level": prof["proactivity_level"],
                 "timelapse_interval_sec": prof["timelapse_interval_sec"],
@@ -792,7 +845,11 @@ class CopilotOrchestrator:
     async def handle_speech_onset(self) -> dict[str, Any]:
         """主驾开口初帧 (t=0ms)：立即冻结多视角相机画面与此刻海拔经纬度！"""
         tel = self.gps.state
-        nearest_name = self.blackboard.nearest_milestone["name"] if self.blackboard.nearest_milestone else "G318"
+        nearest_name = (
+            self.blackboard.nearest_milestone["name"]
+            if self.blackboard.nearest_milestone
+            else (self.blackboard.current_section or "当前路段")
+        )
         latch = self.camera_rig.latch_on_speech_start(
             lat=tel.lat,
             lng=tel.lng,
@@ -830,22 +887,23 @@ class CopilotOrchestrator:
         )
 
     def _sync_wakeword_avatar_context(self) -> None:
-        use_moss = (
-            self.active_avatar_id == "moss_core"
-            or self.companion_personality == "moss_scifi"
-            or self.tts.voice_preset == "moss"
+        ident = self.get_companion_identity()
+        self.asr_vad.wakeword.sync_avatar_context(
+            self.active_avatar_id,
+            force_moss=bool(ident.get("moss_mode")),
+            custom_name=str(ident.get("custom_assistant_name") or ""),
         )
-        self.asr_vad.wakeword.sync_avatar_context(self.active_avatar_id, force_moss=use_moss)
 
     def _build_wake_ack_line(self) -> tuple[str, str]:
-        """生成零大模型延迟的角色专属『我在』唤醒短应答与情绪。"""
-        use_moss = (
-            self.active_avatar_id == "moss_core"
-            or self.companion_personality == "moss_scifi"
-            or self.tts.voice_preset == "moss"
-        )
+        """生成零大模型延迟的角色专属『我在』唤醒短应答与情绪（自定义名字热生效）。"""
+        ident = self.get_companion_identity()
+        use_moss = bool(ident.get("moss_mode"))
+        custom_name = str(ident.get("custom_assistant_name") or "")
         if use_moss:
-            return ("MOSS在线，请下达指令。", "calm")
+            moss_name = str(ident.get("assistant_name") or "MOSS")
+            return (f"{moss_name}在线，请下达指令。", "calm")
+        if custom_name:
+            return (f"哎，{custom_name}在呢！", "happy")
         if self.active_avatar_id == "wanko":
             return ("汪！我在呢，请讲！", "happy")
         if self.active_avatar_id == "zhongli":
@@ -858,13 +916,10 @@ class CopilotOrchestrator:
         return ("哎，我在呢！", "happy")
 
     def _build_sleep_ack_line(self) -> tuple[str, str]:
-        use_moss = (
-            self.active_avatar_id == "moss_core"
-            or self.companion_personality == "moss_scifi"
-            or self.tts.voice_preset == "moss"
-        )
-        if use_moss:
-            return ("MOSS转入静默守候，随时待命。", "calm")
+        ident = self.get_companion_identity()
+        if bool(ident.get("moss_mode")):
+            moss_name = str(ident.get("assistant_name") or "MOSS")
+            return (f"{moss_name}转入静默守候，随时待命。", "calm")
         meta = AVATAR_CATALOG.get(self.active_avatar_id, AVATAR_CATALOG["hiyori"])
         if meta.get("gender") == "male" or self.tts.voice_preset in ("yunxi", "yunjian"):
             return ("好嘞，有事随时叫我。", "calm")
@@ -1139,12 +1194,8 @@ class CopilotOrchestrator:
 
     def current_prompt_state(self, force_moss: bool = False, user_query: str = "") -> dict[str, Any]:
         meta = AVATAR_CATALOG.get(self.active_avatar_id, AVATAR_CATALOG["hiyori"])
-        use_moss = (
-            force_moss
-            or self.tts.voice_preset == "moss"
-            or self.companion_personality == "moss_scifi"
-            or self.active_avatar_id == "moss_core"
-        )
+        ident = self.get_companion_identity(force_moss=force_moss)
+        use_moss = bool(ident["moss_mode"])
         is_male = (not use_moss) and (
             self.tts.voice_preset in ("yunxi", "yunjian") or meta.get("gender") == "male"
         )
@@ -1160,6 +1211,10 @@ class CopilotOrchestrator:
             "male_buddy_mode": is_male,
             "personality": self.companion_personality,
             "character_name": meta["name"],
+            "assistant_name": ident["assistant_name"],
+            "driver_address": ident["driver_address"],
+            "driver_address_mode": ident["driver_address_mode"],
+            "assistant_self_ref": ident["assistant_self_ref"],
             "trip_profile": self._cached_trip_profile,
             "guide_snippets": guide_snippets,
         }
@@ -1178,7 +1233,8 @@ class CopilotOrchestrator:
                 self.companion_personality = "moss_scifi"
             elif self.companion_personality == "moss_scifi":
                 self.companion_personality = "calm_veteran" if meta["gender"] == "male" else "lively_cute"
-            self._sync_wakeword_avatar_context()
+            self._persist_companion_state()
+            ident = self._sync_companion_runtime()
 
             await self.broadcast(
                 {
@@ -1189,6 +1245,7 @@ class CopilotOrchestrator:
                     "personality": self.companion_personality,
                     "personality_label": PERSONALITY_CATALOG[self.companion_personality]["label"],
                     "auto_moss_hazard": self.auto_moss_hazard,
+                    "companion_identity": ident,
                     "gesture": "greeting",
                     "wakeword": self.asr_vad.wakeword.get_status(),
                 }
@@ -1198,6 +1255,7 @@ class CopilotOrchestrator:
                 "switched_avatar": meta["name"],
                 "active_voice": self.tts.voice_preset,
                 "personality": PERSONALITY_CATALOG[self.companion_personality]["label"],
+                "assistant_name": ident["assistant_name"],
             }
 
         if name == "switch_voice_preset":
@@ -1206,13 +1264,15 @@ class CopilotOrchestrator:
             self._explicit_voice_set_in_turn = True
             if info["preset"] == "moss":
                 self.companion_personality = "moss_scifi"
-            self._sync_wakeword_avatar_context()
+            self._persist_companion_state()
+            ident = self._sync_companion_runtime()
             await self.broadcast(
                 {
                     "type": "cockpit_control",
                     "voice_preset": self.tts.voice_preset,
                     "voice_label": info["label"],
                     "personality": self.companion_personality,
+                    "companion_identity": ident,
                     "wakeword": self.asr_vad.wakeword.get_status(),
                 }
             )
@@ -1226,7 +1286,8 @@ class CopilotOrchestrator:
                     self.tts.set_voice_preset("moss")
             if "auto_moss_hazard" in args and args["auto_moss_hazard"] is not None:
                 self.auto_moss_hazard = bool(args["auto_moss_hazard"])
-            self._sync_wakeword_avatar_context()
+            self._persist_companion_state()
+            ident = self._sync_companion_runtime()
             await self.broadcast(
                 {
                     "type": "cockpit_control",
@@ -1234,6 +1295,7 @@ class CopilotOrchestrator:
                     "personality_label": PERSONALITY_CATALOG[self.companion_personality]["label"],
                     "voice_preset": self.tts.voice_preset,
                     "auto_moss_hazard": self.auto_moss_hazard,
+                    "companion_identity": ident,
                     "wakeword": self.asr_vad.wakeword.get_status(),
                 }
             )
@@ -1242,6 +1304,40 @@ class CopilotOrchestrator:
                 "personality": self.companion_personality,
                 "personality_label": PERSONALITY_CATALOG[self.companion_personality]["label"],
                 "auto_moss_hazard": self.auto_moss_hazard,
+                "assistant_name": ident["assistant_name"],
+            }
+
+        if name == "set_companion_identity":
+            patch: dict[str, Any] = {}
+            for key in ("assistant_name", "driver_address", "driver_address_mode", "assistant_self_ref"):
+                if key in args and args[key] is not None:
+                    patch[key] = str(args[key])
+            if not patch:
+                return {"ok": False, "error": "empty_identity_patch"}
+            ok, errors, _prof = self.companion_store.update(patch)
+            if not ok:
+                return {
+                    "ok": False,
+                    "errors": errors,
+                    "companion_identity": self.get_companion_identity(),
+                    "hint": "名字或称呼不符合要求，请用温和口吻告知车主原因并建议换一个（名字 2~8 字，称呼 1~6 字，不能含退下/闭嘴/静音等控制词）。",
+                }
+            ident = self._sync_companion_runtime()
+            await self.broadcast(
+                {
+                    "type": "companion_identity_sync",
+                    "companion_identity": ident,
+                    "wakeword": self.asr_vad.wakeword.get_status(),
+                }
+            )
+            return {
+                "ok": True,
+                "assistant_name": ident["assistant_name"],
+                "driver_address": ident["driver_address"],
+                "driver_address_mode": ident["driver_address_mode"],
+                "assistant_self_ref": ident["assistant_self_ref"],
+                "wake_words": ident["wake_words"],
+                "note": "已立即热生效并持久化，无需重启；后续回复请立即使用新的名字/称呼。",
             }
 
         if name == "trigger_avatar_gesture":
@@ -1561,7 +1657,12 @@ class CopilotOrchestrator:
                 )
 
                 if not is_proactive:
-                    filler = build_instant_filler(slots, intent.is_journal, moss_mode=use_moss)
+                    filler = build_instant_filler(
+                        slots,
+                        intent.is_journal,
+                        moss_mode=use_moss,
+                        assistant_name=str(self.get_companion_identity().get("assistant_name") or ""),
+                    )
                     await self.broadcast(
                         {
                             "type": "avatar_emotion",
@@ -1728,6 +1829,10 @@ class CopilotOrchestrator:
                         male_buddy_mode=is_male_buddy,
                         personality=self.companion_personality,
                         character_name=str(p_state["character_name"]),
+                        assistant_name=str(p_state.get("assistant_name", "")),
+                        driver_address=str(p_state.get("driver_address", "")),
+                        driver_address_mode=str(p_state.get("driver_address_mode", "rare")),
+                        assistant_self_ref=str(p_state.get("assistant_self_ref", "auto")),
                         prompt_state_getter=lambda: self.current_prompt_state(
                             force_moss=hazard_moss,
                             user_query=user_text,
@@ -2414,6 +2519,7 @@ async def post_create_trip(req: TripCreateRequest) -> dict[str, Any]:
         started_date=req.started_date,
         custom_persona_prompt=req.custom_persona_prompt,
         custom_guide_doc=req.custom_guide_doc,
+        route_mode=req.route_mode,
     )
     orchestrator.switch_active_trip_context(new_prof["trip_id"])
     await orchestrator.broadcast(orchestrator.build_hud_state())
@@ -2628,6 +2734,7 @@ async def get_dashboard_overview(trip_day: int | None = None) -> dict[str, Any]:
             "section_name": orchestrator.blackboard.current_section,
             "dist_to_dest_km": orchestrator.blackboard.dist_to_lhasa_km,
             "destination_name": prof["destination_name"],
+            "cruise_mode": prof["route_mode"] == "cruise",
         },
         "archive_stats": orchestrator.archiver.get_archive_stats(
             orchestrator.active_trip_id,
@@ -2921,20 +3028,33 @@ async def post_quiet(req: QuietModeRequest) -> dict[str, Any]:
 
 @app.post("/api/tts/voice")
 async def post_tts_voice(req: VoicePresetRequest) -> dict[str, Any]:
+    state_changed = False
     if req.avatar_id and req.avatar_id in AVATAR_CATALOG:
         orchestrator.active_avatar_id = req.avatar_id
+        state_changed = True
     if req.personality and req.personality in PERSONALITY_CATALOG:
         orchestrator.companion_personality = req.personality
+        state_changed = True
     if req.auto_moss_hazard is not None:
         orchestrator.auto_moss_hazard = bool(req.auto_moss_hazard)
+        state_changed = True
     info = orchestrator.tts.set_voice_preset(req.preset or orchestrator.tts.voice_preset)
-    orchestrator._sync_wakeword_avatar_context()
-    await orchestrator.broadcast({"type": "wakeword_sync", "wakeword": orchestrator.asr_vad.wakeword.get_status()})
+    if req.preset:
+        state_changed = True
+    if state_changed:
+        orchestrator._persist_companion_state()
+        ident = orchestrator._sync_companion_runtime()
+    ww_status = orchestrator.asr_vad.wakeword.get_status()
+    await orchestrator.broadcast({"type": "wakeword_sync", "wakeword": ww_status})
+    await orchestrator.broadcast(
+        {"type": "companion_identity_sync", "companion_identity": ident, "wakeword": ww_status}
+    )
     if req.preview:
         if req.auto_moss_hazard is True and req.preset is None:
+            moss_name = str(ident.get("assistant_name") or "MOSS")
             asyncio.create_task(
                 orchestrator.speak_preview_line(
-                    "MOSS提示您：550W险段护航协议已激活，高危冰雪垭口与急弯路段将由MOSS自动接管。",
+                    f"{moss_name}提示您：550W险段护航协议已激活，高危冰雪垭口与急弯路段将由{moss_name}自动接管。",
                     emotion="calm",
                     voice_override="moss",
                 )
@@ -2946,12 +3066,62 @@ async def post_tts_voice(req: VoicePresetRequest) -> dict[str, Any]:
                 "xiaoni": "哈喽老乡！咱从西安一路自驾去拉萨，有啥风景随时喊我记下来嗷！",
                 "yunxi": "兄弟好嘞！副驾交给我，这一趟三一八进藏咱哥俩痛快走起！",
                 "yunjian": "旅途漫长，山高路远，前方路况与沿途风物便由我为你留意。",
-                "moss": "550W量子领航核心已上线。道路千万条，安全第一条；MOSS将全程监控G318海拔与暗冰态势。",
+                "moss": "550W量子领航核心已上线。道路千万条，安全第一条；将全程监控G318海拔与暗冰态势。",
             }
             line = preview_lines.get(info["preset"], preview_lines["xiaoyi"])
             emo = "calm" if info["preset"] == "moss" else "happy"
+            if ident.get("custom_assistant_name"):
+                line = f"我是{ident['assistant_name']}。" + line
             asyncio.create_task(orchestrator.speak_preview_line(line, emotion=emo))
-    return {"ok": True, "auto_moss_hazard": orchestrator.auto_moss_hazard, **info}
+    return {
+        "ok": True,
+        "auto_moss_hazard": orchestrator.auto_moss_hazard,
+        "companion_identity": ident,
+        "wakeword": ww_status,
+        **info,
+    }
+
+
+class CompanionProfileRequest(BaseModel):
+    assistant_name: str | None = None
+    driver_address: str | None = None
+    driver_address_mode: str | None = None
+    assistant_self_ref: str | None = None
+
+
+@app.get("/api/companion/profile")
+async def get_companion_profile() -> dict[str, Any]:
+    return {
+        "ok": True,
+        "profile": orchestrator.companion_store.get(),
+        "companion_identity": orchestrator.get_companion_identity(),
+        "wakeword": orchestrator.asr_vad.wakeword.get_status(),
+    }
+
+
+@app.post("/api/companion/profile")
+async def post_companion_profile(req: CompanionProfileRequest) -> dict[str, Any]:
+    patch = {k: v for k, v in req.model_dump().items() if v is not None}
+    ok, errors, prof = orchestrator.companion_store.update(patch)
+    if not ok:
+        return {
+            "ok": False,
+            "errors": errors,
+            "message": "；".join(errors),
+            "profile": prof,
+            "companion_identity": orchestrator.get_companion_identity(),
+        }
+    ident = orchestrator._sync_companion_runtime()
+    ww_status = orchestrator.asr_vad.wakeword.get_status()
+    await orchestrator.broadcast(
+        {"type": "companion_identity_sync", "companion_identity": ident, "wakeword": ww_status}
+    )
+    return {
+        "ok": True,
+        "profile": prof,
+        "companion_identity": ident,
+        "wakeword": ww_status,
+    }
 
 
 @app.get("/api/tts/lexicon")

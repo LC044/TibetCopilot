@@ -87,6 +87,7 @@ class WorldStateBlackboard:
     current_section: str = "康定-新都桥(G318)"
     destination_name: str = "拉萨"
     dist_to_lhasa_km: float = 1825.0
+    is_cruise_mode: bool = False
     nearest_milestone: dict[str, Any] | None = None
     ahead_milestones: list[dict[str, Any]] = field(default_factory=list)
     nearest_gas: dict[str, Any] | None = None
@@ -150,9 +151,14 @@ class WorldStateBlackboard:
 
         self.climb_30m_m = float(climb_30m)
         self.current_section = str(route_ctx.get("current_section") or self.current_section)
-        if route_ctx.get("destination_name"):
-            self.destination_name = str(route_ctx["destination_name"])
-        self.dist_to_lhasa_km = float(route_ctx.get("dist_to_lhasa_km") or self.dist_to_lhasa_km)
+        self.is_cruise_mode = bool(route_ctx.get("cruise_mode"))
+        if self.is_cruise_mode:
+            self.destination_name = str(route_ctx.get("destination_name") or "自由巡航")
+            self.dist_to_lhasa_km = 0.0
+        else:
+            if route_ctx.get("destination_name"):
+                self.destination_name = str(route_ctx["destination_name"])
+            self.dist_to_lhasa_km = float(route_ctx.get("dist_to_lhasa_km") or self.dist_to_lhasa_km)
         self.nearest_milestone = route_ctx.get("nearest")
         self.ahead_milestones = list(route_ctx.get("ahead") or [])
         self.nearest_gas = route_ctx.get("nearest_gas")
@@ -213,7 +219,12 @@ class WorldStateBlackboard:
         ahead_desc = "；".join(
             f"{m['name']}({m['direct_dist_km']}km,海拔{m['altitude_m']}m,暗冰:{m['winter_ice_risk']})"
             for m in self.ahead_milestones[:ahead_limit]
-        ) or f"{self.destination_name}终点在望"
+        ) or ("自由巡航(无固定目的地，随性驾驶)" if self.is_cruise_mode else f"{self.destination_name}终点在望")
+        route_line = (
+            "模式:自由巡航(无固定目的地)"
+            if self.is_cruise_mode
+            else f"距{self.destination_name}:{int(self.dist_to_lhasa_km)}km"
+        )
         gas_desc = f"{self.nearest_gas['name']}({self.nearest_gas['direct_dist_km']}km)" if self.nearest_gas else "前方城镇"
         hosp_desc = (
             f"{self.nearest_hospital['name']}({self.nearest_hospital['direct_dist_km']}km)"
@@ -239,7 +250,7 @@ class WorldStateBlackboard:
             f"[世界状态黑板] 行程:Day{self.trip_day} {self.local_time_str} | 路段:{self.current_section} | "
             f"坐标:{self.lat:.4f}N,{self.lng:.4f}E | 海拔:{int(self.altitude_m)}m(30min爬升+{int(self.climb_30m_m)}m) | "
             f"车速:{int(self.speed_kmh)}km/h | 驾驶负荷:{load_cn}(2min转向累计{int(self.yaw_change_2min_deg)}°) | "
-            f"连续驾驶:{int(self.continuous_driving_min)}min | 距{self.destination_name}:{int(self.dist_to_lhasa_km)}km | "
+            f"连续驾驶:{int(self.continuous_driving_min)}min | {route_line} | "
             f"前方节点:{ahead_desc} | 最近92#油站:{gas_desc} | 最近医疗吸氧:{hosp_desc} | 最近供氧住宿:{oxy_desc} | "
             f"可用视角:{','.join(self.available_cameras)} | 网况:{self.network_tier}"
             f"{dl_line}{prefetch_line}"

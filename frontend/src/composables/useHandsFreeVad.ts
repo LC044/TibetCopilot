@@ -65,6 +65,7 @@ export interface HandsFreeVadOptions {
   isAiThinking?: () => boolean
   isVoiceprintLockActive?: () => boolean
   isWakewordStandby?: () => boolean
+  getAssistantName?: () => string
   onVoiceprintUpdated?: (vp: VoiceprintInfo) => void
   onWakewordUpdated?: (ww: WakewordInfo) => void
   onFallbackDemo?: () => void
@@ -725,8 +726,9 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
     }
 
     const roleTitle = role === 'copilot' ? '副驾旅伴' : role === 'passenger' ? '后排同行人' : '主驾车主'
+    const assistantName = (opts.getAssistantName?.() || '小豆').trim() || '小豆'
     isEnrollingVoiceprint.value = true
-    showGentleNote(`🎙️ 正在采集${roleTitle}声纹(4秒):请正常说一句“你好小豆，咱们出发自驾啦”...`, 4800)
+    showGentleNote(`🎙️ 正在采集${roleTitle}声纹(4秒):请正常说一句“你好${assistantName}，咱们出发自驾啦”...`, 4800)
 
     const ok = await captureFixedOrManual16k(async (samples16k) => {
       try {

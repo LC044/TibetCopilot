@@ -179,20 +179,26 @@ class LLMRouter:
             await asyncio.sleep(3.0)
 
     def build_telemetry_prompt(self, telemetry: dict[str, Any], route_ctx: dict[str, Any], climb_30m: float) -> str:
+        is_cruise = bool(route_ctx.get("cruise_mode"))
         ahead_list = route_ctx.get("ahead", [])
         ahead_desc = "；".join(
             f"{m['name']}({m['direct_dist_km']}km,海拔{m['altitude_m']}m,暗冰风险:{m['winter_ice_risk']})"
             for m in ahead_list[:2]
-        ) or "即将抵达拉萨终点"
+        ) or ("无固定目的地，自由巡航" if is_cruise else "即将抵达拉萨终点")
         gas = route_ctx.get("nearest_gas")
         gas_desc = f"{gas['name']}({gas['direct_dist_km']}km)" if gas else "前方城镇补给"
+        route_part = (
+            "模式:自由巡航(无固定目的地)"
+            if is_cruise
+            else f"距{route_ctx.get('destination_name') or '终点'}剩余:{int(route_ctx.get('dist_to_lhasa_km', 0))}km"
+        )
         return (
             f"[实时行车遥测] 路段:{route_ctx.get('current_section')} | "
             f"坐标:{telemetry['lat']:.4f}N,{telemetry['lng']:.4f}E | "
             f"海拔:{int(telemetry['altitude_m'])}m(近30min爬升+{int(climb_30m)}m) | "
             f"车速:{int(telemetry['speed_kmh'])}km/h | "
             f"连续驾驶:{int(telemetry['continuous_driving_min'])}分钟 | "
-            f"距拉萨剩余:{int(route_ctx.get('dist_to_lhasa_km', 0))}km | "
+            f"{route_part} | "
             f"前方节点:{ahead_desc} | 最近92#油站:{gas_desc} | 网络档位:{self.network_tier}"
         )
 
@@ -483,6 +489,16 @@ class LLMRouter:
         ahead = (route_ctx.get("ahead") or [nearest])[0] if route_ctx.get("ahead") else nearest
         alt = int(telemetry["altitude_m"])
         gas = route_ctx.get("nearest_gas")
+
+        if route_ctx.get("cruise_mode"):
+            cruise_gas = f"离咱们最近的中石油是{gas['name']}，大概{gas['direct_dist_km']}公里。" if gas else ""
+            return (
+                "happy",
+                [
+                    f"自由巡航模式开着呢！现在海拔{alt}米，没有目的地，往哪儿开你说了算～",
+                    f"{cruise_gas}想定个去处随时喊我帮你规划路线，不想定咱就继续溜达！",
+                ],
+            )
 
         if snapshot is not None:
             return (

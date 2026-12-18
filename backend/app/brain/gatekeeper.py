@@ -604,11 +604,16 @@ class AttentionGatekeeper:
         if self.blackboard.speed_kmh >= 12.0 and day_key not in self._departed_days:
             self._departed_days.add(day_key)
             if self.timeline_service is not None:
+                dep_summary = (
+                    f"从 {loc_nm} 启程，自由巡航随心驾驶（无固定目的地）"
+                    if self.blackboard.is_cruise_mode
+                    else f"从 {loc_nm} 启程驶向 {self.blackboard.destination_name}（距终点 {int(self.blackboard.dist_to_lhasa_km)}km）"
+                )
                 self.timeline_service.record_event(
                     trip_day=self.blackboard.trip_day,
                     event_type="departure",
                     title=f"🚗 Day {self.blackboard.trip_day} 正式起步发车",
-                    summary=f"从 {loc_nm} 启程驶向 {self.blackboard.destination_name}（距终点 {int(self.blackboard.dist_to_lhasa_km)}km）",
+                    summary=dep_summary,
                     location_name=loc_nm,
                     lat=self.blackboard.lat,
                     lng=self.blackboard.lng,
@@ -617,16 +622,30 @@ class AttentionGatekeeper:
                     now_mono=mono,
                 )
             if not is_quiet and load != "high" and self.proactivity_level != "quiet_guard":
+                is_cruise = self.blackboard.is_cruise_mode
                 dep_tail = (
-                    "请以 MOSS 第三人称输出2句简练庄重的起航通告，汇报当前坐标、终点剩余航程及前方首站路况！"
-                    if self._is_moss_fn()
-                    else "请用2句元气满满的副驾口吻开启今天的新征程并简述前方第一站看点！"
+                    "请以 MOSS 第三人称输出2句简练庄重的起航通告，汇报当前坐标、自由巡航状态与实时路况！"
+                    if is_cruise and self._is_moss_fn()
+                    else (
+                        "请用2句元气满满的副驾口吻开启今天说走就走的自由巡航，提醒系好安全带、想停就停！"
+                        if is_cruise
+                        else (
+                            "请以 MOSS 第三人称输出2句简练庄重的起航通告，汇报当前坐标、终点剩余航程及前方首站路况！"
+                            if self._is_moss_fn()
+                            else "请用2句元气满满的副驾口吻开启今天的新征程并简述前方第一站看点！"
+                        )
+                    )
+                )
+                dep_route_text = (
+                    "今天不设目的地，自由巡航，想往哪开就往哪开"
+                    if is_cruise
+                    else f"距终点{self.blackboard.destination_name}约{int(self.blackboard.dist_to_lhasa_km)}km"
                 )
                 cand = ProactiveCandidate(
                     priority="P2",
                     trigger_type="morning_departure_brief",
                     prompt=(
-                        f"【Day{self.blackboard.trip_day}发车领航简报】车辆刚刚起步出发！当前在{loc_nm}，距终点{self.blackboard.destination_name}约{int(self.blackboard.dist_to_lhasa_km)}km。"
+                        f"【Day{self.blackboard.trip_day}发车领航简报】车辆刚刚起步出发！当前在{loc_nm}，{dep_route_text}。"
                         f"前方路况预囤：{self.blackboard.prefetched_brief or '通畅'}。{dep_tail}"
                     ),
                     auto_photo=False,

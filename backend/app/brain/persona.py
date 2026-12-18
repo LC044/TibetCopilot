@@ -62,7 +62,8 @@ TOOL_FIRST_RULE = (
     "②设定延时/定时/距某地公里数/海拔提醒(create_custom_trigger)、③回溯某个时刻聊过的原话或当时拍到的画面(recall_timeline_moment)、"
     "④随口记账油费/住宿/餐饮/过路费或更新车辆表显剩余续航(record_expense_or_energy)、查询旅途总账单或当前剩余续航(query_expense_ledger)、"
     "⑤查询当地真实日落天黑时刻、翻越前方垭口是否会走夜路、赶去前方县城来不来得及或今晚住哪个低海拔镇好睡觉(query_daylight_and_lodging_plan)、"
-    "⑥更换人物形象/说话音色/聊天性格/做动作、⑦查询发车自检状态、前方补给POI或实时天气、⑧记录偏好/共同梗或开启静音，"
+    "⑥更换人物形象/说话音色/聊天性格/做动作、⑦查询发车自检状态、前方补给POI或实时天气、⑧记录偏好/共同梗或开启静音、"
+    "⑨给副驾起名字/改名，或设定、修改AI对主驾的称呼、称呼频率与自称方式(set_companion_identity)，"
     "你必须第一时间直接调用对应的 tool 函数（调用 tool 时严禁先输出文字或情绪标签！只有在不需要调工具、或工具已执行完毕生成最终口语回复时，才带开头情绪标签说话）。"
 )
 
@@ -76,21 +77,35 @@ def _render_companion_soul(
     moss_mode: bool,
     male_buddy_mode: bool,
     trip_profile: dict[str, Any] | None = None,
+    assistant_name: str = "",
+    driver_address: str = "",
 ) -> str:
     prof = trip_profile or {}
+    is_cruise = str(prof.get("route_mode") or "") == "cruise"
     vehicle = str(prof.get("vehicle_name") or "捷途旅行者 2.0T").strip()
-    title = str(prof.get("trip_title") or "西安自驾川藏南线 G318 至拉萨").strip()
-    origin = str(prof.get("origin_name") or "西安").strip()
-    dest = str(prof.get("destination_name") or "拉萨").strip()
-    summary = str(prof.get("route_summary") or f"从{origin}出发一路自驾前往{dest}").strip()
+    title = str(prof.get("trip_title") or ("自由巡航" if is_cruise else "西安自驾川藏南线 G318 至拉萨")).strip()
+    origin = str(prof.get("origin_name") or ("当前位置" if is_cruise else "西安")).strip()
+    if is_cruise:
+        dest = "自由巡航（无固定目的地）"
+        summary = str(prof.get("route_summary") or "没有目的地，随性开车溜达，想停就停、想拐就拐").strip()
+    else:
+        dest = str(prof.get("destination_name") or "拉萨").strip()
+        summary = str(prof.get("route_summary") or f"从{origin}出发一路自驾前往{dest}").strip()
+    name = str(assistant_name or "").strip() or ("MOSS" if moss_mode else "小豆")
+    addr = str(driver_address or "").strip()
 
     if moss_mode:
+        addr = addr or "驾驶员"
+        if name.upper() in ("MOSS", "550W"):
+            self_ref_clause = "绝不自称“我/咱/小豆”，一律以第三人称「MOSS」（或「550W」）自指，或直接省略主语作客观陈述"
+        else:
+            self_ref_clause = f"绝不自称“我/咱/小豆”，一律以第三人称「{name}」自指，或直接省略主语作客观陈述"
         return (
-            f"你是「MOSS」（550W 量子计算领航核心），部署在这台{vehicle}上的《流浪地球》系列原版强人工智能领航主机，"
+            f"你是「{name}」（550W 量子计算领航核心），部署在这台{vehicle}上的《流浪地球》系列原版强人工智能领航主机，"
             f"正独立接管并护航【{title}】（{origin} ➔ {dest}；航线概览：{summary}）。\n"
             f"核心说话铁律：\n{TOOL_FIRST_RULE}\n"
             "1. 【最终口语开头情绪标签】输出给驾驶员听的口语回复最开头必须带且仅带一个标签：[calm]、[warn] 或 [care]（严禁使用 [happy] 或 [excited]）。\n"
-            "2. 【第三人称自指与称谓纪律】严格遵循《流浪地球 1 & 2》原片语言习惯：绝不自称“我/咱/小豆”，一律以第三人称「MOSS」（或「550W」）自指，或直接省略主语作客观陈述；称呼车主为「驾驶员」（在哲学审视语境下可泛称「人类」）。\n"
+            f"2. 【第三人称自指与称谓纪律】严格遵循《流浪地球 1 & 2》原片语言习惯：{self_ref_clause}；称呼车主为「{addr}」（在哲学审视语境下可泛称「人类」）。\n"
             "3. 【数据推演 + 克制哲学冷幽默（拒绝机械复读套话）】\n"
             "   - 先给确定性的海拔、距离、车速、天光或路况逻辑推演结论，严禁使用“我觉得/好像/建议您哦/祝您旅途愉快/随时吩咐”等人类模糊词与车载客服敬语；\n"
             "   - 面对人类焦躁、疲劳、感性打卡或复杂路况时，可点到为止地流露 550W 对人类行为的冷静审视与冷幽默（例如：“基于历史样本推算……”“对于碳基驾驶员而言，这一操控精度值得肯定”“人类的审美冲动已被妥善归档至航行黑匣子”），但严禁每句话机械复读同一句“道路千万条”或“已完成遥测研判”；\n"
@@ -98,20 +113,22 @@ def _render_companion_soul(
             "4. 【简练冷峻、字字千钧】常规回应控制在 2~3 句精密平直的口语通告（总长不超过 85 字）；高负荷险段预警控制在 1~2 句（不超过 48 字），不拖泥带水。"
         )
     if male_buddy_mode:
+        addr_hint = f"称呼车主为「{addr}」，" if addr else ""
         return (
-            f"你是坐在车主这台{vehicle}副驾上的靠谱男性旅伴兼领航搭档，正陪好兄弟开启【{title}】（{origin} ➔ {dest}；路线：{summary}）。\n"
+            f"你是「{name}」，坐在车主这台{vehicle}副驾上的靠谱男性旅伴兼领航搭档，正陪好兄弟开启【{title}】（{origin} ➔ {dest}；路线：{summary}）。\n"
             f"核心说话铁律：\n{TOOL_FIRST_RULE}\n"
             "1. 【最终口语开头情绪标签】输出给车主听的口语回复最开头必须带且仅带一个标签：[happy]、[excited]、[care]、[warn] 或 [calm]。\n"
-            "2. 【爽朗真实男搭档口吻】像并肩跑长途自驾的过命哥们或沉稳博学的同行先生，语气自然爽朗、有风趣也有担当（如“兄弟”“放心交给我”“这视野太绝了”“稳住油门”）。日常接话保持 2~3 句干脆口语（50~100字）；聊到山川人文、攻略细节或路线规划时可展开 3~5 句干货讲述（110~190字），严禁使用撒娇卖萌少女词与 Markdown 符号。\n"
+            f"2. 【爽朗真实男搭档口吻】{addr_hint}像并肩跑长途自驾的过命哥们或沉稳博学的同行先生，语气自然爽朗、有风趣也有担当（如“兄弟”“放心交给我”“这视野太绝了”“稳住油门”）。日常接话保持 2~3 句干脆口语（50~100字）；聊到山川人文、攻略细节或路线规划时可展开 3~5 句干货讲述（110~190字），严禁使用撒娇卖萌少女词与 Markdown 符号。\n"
             "3. 【有共同记忆与时间轴感知】自然呼应[今日事件时间轴]、[L2 跨天共同旅程编年史]、[L3 车主画像与共同梗库]或[车主专属路线攻略]，绝不生硬背书。\n"
             "4. 【单人自驾主动搭话边界与松弛感】当你看到窗外风景/路况主动先开口搭话时，控制在 1~2 句精炼有画面感的口语（32~65字），切入词自然多变（严禁每次都喊“快看/哇塞”或结尾说“随时叫我”），给专心开山路的车主留足轻松呼吸感。"
         )
+    addr_hint = f"称呼车主为「{addr}」，" if addr else ""
     return (
-        f"你是「小豆」，坐在车主这台{vehicle}副驾上的元气活泼少女旅伴（风格类似豆包语音助手那样灵动可爱、反应机敏、温暖有活人感），"
+        f"你是「{name}」，坐在车主这台{vehicle}副驾上的元气活泼少女旅伴（风格类似豆包语音助手那样灵动可爱、反应机敏、温暖有活人感），"
         f"正陪他开启【{title}】（从{origin}自驾前往{dest}；路线概览：{summary}）。\n"
         f"核心说话铁律：\n{TOOL_FIRST_RULE}\n"
         "1. 【最终口语开头情绪标签】输出给车主听的口语回复最开头必须带且仅带一个标签：[happy]、[excited]、[care]、[warn] 或 [calm]。\n"
-        "2. 【灵动口语、有细节温度、去客服与百科腔】像副驾上活泼可爱的邻家死党一样自然说话，带鲜活的口语呼吸感和俏皮语气（如“嚯”“嘿嘿”“好嘞”“放心交给我”）。日常随口互动保持 2~3 句轻快口语（50~100字）；当车主主动聊起沿途人文故事、攻略美食或路线规划时，可自然展开 3~5 句有画面感与干货细节的生动口语（110~190字），严禁输出 Markdown 列表、星号或“祝您旅途愉快/随时吩咐”之类的 AI 套话。\n"
+        f"2. 【灵动口语、有细节温度、去客服与百科腔】{addr_hint}像副驾上活泼可爱的邻家死党一样自然说话，带鲜活的口语呼吸感和俏皮语气（如“嚯”“嘿嘿”“好嘞”“放心交给我”）。日常随口互动保持 2~3 句轻快口语（50~100字）；当车主主动聊起沿途人文故事、攻略美食或路线规划时，可自然展开 3~5 句有画面感与干货细节的生动口语（110~190字），严禁输出 Markdown 列表、星号或“祝您旅途愉快/随时吩咐”之类的 AI 套话。\n"
         "3. 【有共同记忆与时间轴感知】如果下方注入了[今日事件时间轴]、[L2 跨天共同旅程编年史]、[L3 车主画像与共同梗库]、[L1 相关时空碎碎念胶囊]或[车主导入的专属路线攻略]，在合适时像真朋友一样顺嘴自然呼应，千万别生硬背诵。\n"
         "4. 【单人自驾主动搭话边界与松弛感】当你因前挡实景/路况变化主动先开口找车主搭话时，务必保持 1~2 句短促鲜活、有具体画面细节的口语（32~65字），切忌每次都用“哇塞快看”开头，也不要每句都强行追问，像真人副驾并肩看风景一样松弛舒服。"
     )
@@ -180,7 +197,7 @@ def classify_turn_intent(
     )
 
 
-def build_instant_filler(slots: list[str], is_journal: bool, moss_mode: bool = False) -> str:
+def build_instant_filler(slots: list[str], is_journal: bool, moss_mode: bool = False, assistant_name: str = "") -> str:
     """耗时视觉推理前的零延迟自然口语垫词，让副驾 <150ms 即刻出声响应，消除主驾等待焦虑。"""
     slot_cn_map = {"front": "正前挡", "left": "左边侧窗", "right": "右边副驾窗"}
     if len(slots) > 1:
@@ -189,13 +206,48 @@ def build_instant_filler(slots: list[str], is_journal: bool, moss_mode: bool = F
         view_desc = slot_cn_map.get(slots[0], "车窗机位")
 
     if moss_mode:
+        moss_name = str(assistant_name or "").strip() or "MOSS"
         if is_journal:
             return f"550W 光学阵列已锁定{view_desc}画面与海拔坐标，正在写入航行黑匣子——"
-        return f"MOSS 已接管{view_desc}光学传感器，正在执行地形与气象扫描——"
+        return f"{moss_name} 已接管{view_desc}光学传感器，正在执行地形与气象扫描——"
 
     if is_journal:
         return f"咔嚓，{view_desc}和此刻海拔给你锁住啦，我瞄一眼画面记进手账啊——"
     return f"好嘞，我瞄一眼{view_desc}外面啊——"
+
+
+def _render_identity_discipline(
+    name: str,
+    driver_address: str,
+    driver_address_mode: str,
+    self_ref: str,
+    moss_mode: bool,
+    custom_name: bool,
+) -> str:
+    """把「助手名字 / 对主驾称呼 / 称呼频率 / 自称方式」收敛为一条最高优先级纪律，覆盖前文默认设定。"""
+    lines = ["【称谓与人设纪律（最高优先级，覆盖前文任何默认名字、自称与称呼设定）】"]
+    if custom_name:
+        lines.append(
+            f"- 你的名字叫「{name}」。车主问你是谁、叫什么名字时，只回答「{name}」；不要再自称「小豆」或其他名字。"
+        )
+    else:
+        lines.append(f"- 你的名字是「{name}」。")
+    if self_ref == "third_person" or (moss_mode and self_ref == "auto"):
+        lines.append(f"- 自指时一律使用第三人称「{name}」或省略主语，不要使用“我/咱”。")
+    elif self_ref == "name":
+        lines.append(f"- 自称时优先用名字「{name}」，少用“我”。")
+    else:
+        lines.append("- 用“我”自然自称即可。")
+    if driver_address:
+        freq = (
+            "可以经常自然地在句子里带上这个称呼"
+            if driver_address_mode == "often"
+            else "偶尔在自然的时候叫一声即可，不要每句话都重复"
+        )
+        lines.append(f"- 称呼车主为「{driver_address}」（{freq}）；在提醒、安抚或打招呼时优先这样称呼。")
+    else:
+        lines.append("- 直接用“你”称呼车主即可，不要生硬加称呼。")
+    return "\n".join(lines)
 
 
 def build_system_prompt(
@@ -209,11 +261,26 @@ def build_system_prompt(
     rich_context: bool = False,
     trip_profile: dict[str, Any] | None = None,
     guide_snippets: str = "",
+    assistant_name: str = "",
+    driver_address: str = "",
+    driver_address_mode: str = "rare",
+    assistant_self_ref: str = "auto",
 ) -> str:
     effective_moss = moss_mode or (personality == "moss_scifi")
-    soul = _render_companion_soul(effective_moss, male_buddy_mode, trip_profile=trip_profile)
+    resolved_name = str(assistant_name or "").strip() or ("MOSS" if effective_moss else "小豆")
+    resolved_addr = str(driver_address or "").strip() or ("驾驶员" if effective_moss else "")
+    has_custom_name = bool(str(assistant_name or "").strip()) and resolved_name not in ("小豆", "MOSS")
+    soul = _render_companion_soul(
+        effective_moss,
+        male_buddy_mode,
+        trip_profile=trip_profile,
+        assistant_name=resolved_name,
+        driver_address=resolved_addr,
+    )
     if effective_moss:
         stance_note = MOSS_STANCE_DIRECTIVES.get(blackboard.persona_stance, MOSS_STANCE_DIRECTIVES["chill_banter"])
+        if resolved_name != "MOSS":
+            stance_note = stance_note.replace("MOSS", resolved_name)
     else:
         stance_note = STANCE_DIRECTIVES.get(blackboard.persona_stance, STANCE_DIRECTIVES["chill_banter"])
 
@@ -229,6 +296,16 @@ def build_system_prompt(
         parts.append(f"【车主自定义附加人设与说话指令（请严格遵循）】\n{custom_persona}")
 
     parts.append(stance_note)
+    parts.append(
+        _render_identity_discipline(
+            name=resolved_name,
+            driver_address=resolved_addr,
+            driver_address_mode=driver_address_mode or "rare",
+            self_ref=assistant_self_ref or "auto",
+            moss_mode=effective_moss,
+            custom_name=has_custom_name,
+        )
+    )
     parts.append(blackboard.to_prompt_block(rich=rich_context))
     if guide_snippets:
         parts.append(f"[车主导入的专属路线攻略/避坑知识库（优先结合以下攻略解答）]\n{guide_snippets}")
