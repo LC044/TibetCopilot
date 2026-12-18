@@ -3438,17 +3438,22 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   padding: 20px;
+  padding: max(20px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right))
+    max(20px, env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left));
+  overflow: hidden;
 }
 
 .settings-modal {
   width: min(1100px, 100%);
   height: min(86dvh, 790px);
+  max-height: 100%;
   background: #0b0f17;
   border: 1px solid rgba(148, 163, 184, 0.22);
   border-radius: 20px;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
   display: grid;
   grid-template-columns: 236px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   overflow: hidden;
   color: #f1f5f9;
 }
@@ -3461,6 +3466,8 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .sidebar-brand {
@@ -3491,7 +3498,14 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+  padding-right: 2px;
 }
 
 .nav-item {
@@ -3672,13 +3686,43 @@ onUnmounted(() => {
 }
 
 .main-scroll {
-  flex: 1;
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 18px 24px 26px;
   display: flex;
   flex-direction: column;
   gap: 16px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+
+.main-scroll > * {
+  flex-shrink: 0;
+}
+
+.main-scroll::-webkit-scrollbar,
+.sidebar-nav::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.main-scroll::-webkit-scrollbar-thumb,
+.sidebar-nav::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.26);
+  border-radius: 99px;
+}
+
+.main-scroll::-webkit-scrollbar-thumb:hover,
+.sidebar-nav::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
+}
+
+.main-scroll::-webkit-scrollbar-track,
+.sidebar-nav::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 /* ==================== 通用规整卡片与表单控件 ==================== */
@@ -4621,19 +4665,37 @@ onUnmounted(() => {
 }
 
 @media (max-width: 900px) {
+  .settings-backdrop {
+    padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right))
+      max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  }
   .settings-modal {
-    grid-template-columns: 1fr;
-    height: 92dvh;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    height: min(92dvh, 790px);
   }
   .settings-sidebar {
     border-right: none;
     border-bottom: 1px solid rgba(148, 163, 184, 0.14);
     padding: 12px;
     gap: 8px;
+    min-height: 0;
+    overflow: visible;
+  }
+  .sidebar-brand {
+    padding-bottom: 8px;
   }
   .sidebar-nav {
     flex-direction: row;
+    flex: 0 0 auto;
     overflow-x: auto;
+    overflow-y: hidden;
+    padding-right: 0;
+    padding-bottom: 2px;
+  }
+  .nav-item {
+    flex: 0 0 auto;
+    padding: 8px 12px;
   }
   .nav-sub,
   .sidebar-footer {
