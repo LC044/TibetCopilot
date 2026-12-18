@@ -130,6 +130,8 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
   let segmentConfirmedHuman = false
   let humanConfirmedAtMs = 0
   let vadSegmentStartMs = 0
+  let voicedMs = 0
+  let endSilenceMs = 480
   let postAiContinuedVoicedFrames = 0
 
   function resetEchoProbeState(clearLearnedCeiling = false) {
@@ -296,7 +298,7 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
         negativeSpeechThreshold: 0.34,
         minSpeechMs: 250, // AGENTS.md 红线：持续人声 >250ms 确认有效语音
         preSpeechPadMs: 480, // 预留 480ms 充足首字前导缓冲，彻底杜绝吞起音辅音
-        redemptionMs: 880, // 停顿 880ms 自然收句，避免说话中间喘气换气被腰斩为两半
+        redemptionMs: 480,
         submitUserSpeechOnPause: false,
         ortConfig: (ort) => {
           ort.env.wasm.numThreads = 1
@@ -309,6 +311,15 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
         resumeStream: () => openConfiguredMicStream(),
         onFrameProcessed: (probs, frame) => {
           speechProbability.value = probs.isSpeech
+          // Silero v5 uses 32 ms frames. Leave more breathing room for long utterances.
+          if (probs.isSpeech >= 0.50) {
+            voicedMs += (frame.length * 1000) / 16000
+            const target = voicedMs >= 4000 ? 864 : voicedMs >= 1800 ? 576 : 480
+            if (target !== endSilenceMs) {
+              micVad?.setOptions({ redemptionMs: target })
+              endSilenceMs = target
+            }
+          }
           let sumSq = 0
           for (let i = 0; i < frame.length; i += 2) {
             sumSq += frame[i] * frame[i]
@@ -424,6 +435,9 @@ export function useHandsFreeVad(opts: HandsFreeVadOptions) {
           }
         },
         onSpeechStart: () => {
+          voicedMs = 32
+          endSilenceMs = 480
+          micVad?.setOptions({ redemptionMs: endSilenceMs })
           vadSegmentStartMs = performance.now()
           if (opts.isAiSpeaking?.()) {
             // AI 外放期间暂不盲目置 listening 或打断，交由声学增益调制探针在 ~220ms 内鉴别真假人声

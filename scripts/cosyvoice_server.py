@@ -14,6 +14,8 @@ import os
 import re
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from queue import SimpleQueue
 import time
 import wave
 from pathlib import Path
@@ -34,7 +36,7 @@ if str(MATCHA_DIR) not in sys.path:
     sys.path.insert(0, str(MATCHA_DIR))
 
 import struct
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import partial
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -271,6 +273,7 @@ class CosyVoice2Runtime:
 
             torch.cuda.empty_cache = _smart_empty_cache  # type: ignore[assignment]
         self._lock = threading.Lock()
+        self._stream_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='cosy-stream')
         self.registered_presets: dict[str, dict[str, Any]] = {}
         self._moss_reverb_ir: np.ndarray | None = None
         self.ready: bool = False
@@ -385,7 +388,7 @@ class CosyVoice2Runtime:
                 "instruct": ""
                 if has_authentic_moss_prompt
                 else "请用毫无人类情感波动、字字平直冰冷、绝对匀速克制的量子计算机播报语气说这句话。<|endofprompt|>",
-                "speed": 0.95 if has_authentic_moss_prompt else 0.95,
+                "speed": 0.94 if has_authentic_moss_prompt else 0.94,
             },
         }
 
@@ -425,7 +428,7 @@ class CosyVoice2Runtime:
 
     def _warmup(self) -> None:
         try:
-            _ = self.synthesize_wav("你好呀，咱们出发吧！", preset="xiaoyi")
+            list(self.iter_wav_chunks_tagged("你好呀，咱们出发吧！", preset="xiaoyi"))
             if "moss" in self.registered_presets:
                 _ = self.synthesize_wav("系统就绪。", preset="moss")
         except Exception as exc:
@@ -455,10 +458,12 @@ class CosyVoice2Runtime:
 
     def _apply_moss_550w_postfx(self, sig: np.ndarray) -> np.ndarray:
         """
-        零相位失真、零抽吸的 550W 线性广播级调音链 (<2ms 纯 C 向量化执行)：
+        零相位失真、零抽吸的 550W 电影空间站广播级调音链 (<4ms 纯 C 向量化执行)：
         - 彻底摒弃单声道微延迟/Chorus 重叠（杜绝 119Hz 男低音基频梳状相位抵消导致的忽好忽怪空心感）；
-        - 68Hz 高通 + 105Hz 胸腔厚度 + 330Hz 去闷 + >8.6kHz 柔化压暗温热呼吸感；
-        - 30ms 滑窗向下单向 3.2:1 广播稳态压限 (thresh=0.18，绝不向上抽吸放大句尾轻音与气口) + 有声段 RMS 响度对齐 (-16dBFS)。
+        - 75Hz 高通 + 108Hz 胸腔权威感 + 320Hz 去闷 + 2.1kHz 冷金属清晰度 + 7.4kHz 广播高频滚降（削弱真人近讲气声）；
+        - 30ms 滑窗向下单向 3.2:1 广播稳态压限 (thresh=0.18，绝不向上抽吸放大句尾轻音与气口)；
+        - 叠加零填充线性卷积 550W 冷暗空间站早期反射微混响 (11% 低湿比 + 180ms 自然尾音衰减)，一秒还原太空舱播报距离感；
+        - 有声段 RMS 响度对齐 (-16dBFS) 与防削波限幅。
         """
         n = sig.size
         sr = self.sample_rate
@@ -467,11 +472,11 @@ class CosyVoice2Runtime:
 
         spec = np.fft.rfft(sig)
         freqs = np.fft.rfftfreq(n, 1.0 / sr)
-        hp = 1.0 / np.sqrt(1.0 + (68.0 / np.maximum(freqs, 1.0)) ** 4)
-        lp = 1.0 / np.sqrt(1.0 + (freqs / 8600.0) ** 6)
-        body = 1.0 + 0.20 * np.exp(-0.5 * ((freqs - 105.0) / 36.0) ** 2)
-        de_mud = 1.0 - 0.16 * np.exp(-0.5 * ((freqs - 330.0) / 90.0) ** 2)
-        presence = 1.0 + 0.12 * np.exp(-0.5 * ((freqs - 1850.0) / 450.0) ** 2)
+        hp = 1.0 / np.sqrt(1.0 + (75.0 / np.maximum(freqs, 1.0)) ** 4)
+        lp = 1.0 / np.sqrt(1.0 + (freqs / 7400.0) ** 6)
+        body = 1.0 + 0.20 * np.exp(-0.5 * ((freqs - 108.0) / 36.0) ** 2)
+        de_mud = 1.0 - 0.16 * np.exp(-0.5 * ((freqs - 320.0) / 88.0) ** 2)
+        presence = 1.0 + 0.20 * np.exp(-0.5 * ((freqs - 2100.0) / 480.0) ** 2)
         x = np.fft.irfft(spec * hp * lp * body * de_mud * presence, n=n).astype(np.float32)
 
         win = max(128, int(0.030 * sr))
@@ -487,6 +492,23 @@ class CosyVoice2Runtime:
             gain[over] = 10.0 ** ((out_db - env_db) / 20.0)
         x = x * gain
 
+        # 线性 FFT 卷积叠加 550W 空间站冷暗舱体早期反射微混响（零循环混叠，保留 180ms 自然衰减尾音）
+        ir = self._moss_reverb_ir
+        if ir is not None and ir.size > 0:
+            tail_n = min(int(0.18 * sr), ir.size)
+            out_len = n + tail_n
+            n_fft = 1 << (n + ir.size - 1).bit_length()
+            wet_full = np.fft.irfft(np.fft.rfft(x, n=n_fft) * np.fft.rfft(ir, n=n_fft), n=n_fft)
+            wet = wet_full[:out_len].astype(np.float32)
+            dry = np.zeros(out_len, dtype=np.float32)
+            dry[:n] = x
+            # 对尾音最后 45ms 做平滑余弦收尾，杜绝流式切句时的尾音截断感
+            fade_tail = min(int(0.045 * sr), tail_n)
+            if fade_tail > 8:
+                wet[-fade_tail:] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_tail, dtype=np.float32)))
+            x = 0.92 * dry + 0.12 * wet
+            env = np.sqrt(np.convolve(x * x, np.ones(win, dtype=np.float32) / float(win), mode="same") + 1e-10)
+
         voiced_mask = env > 0.035
         if np.any(voiced_mask):
             v_rms = float(np.sqrt(np.mean(x[voiced_mask] ** 2) + 1e-9))
@@ -497,26 +519,32 @@ class CosyVoice2Runtime:
             x = x * (0.86 / pk)
         return x.astype(np.float32)
 
-    def _encode_pcm_wav(self, samples_f32: np.ndarray, tail_pause_sec: float = 0.16) -> bytes:
+    def _encode_pcm_wav(
+        self, samples_f32: np.ndarray, tail_pause_sec: float = 0.16, trim_db: float = -46.0,
+        *, first: bool = True, last: bool = True,
+    ) -> bytes:
         full = samples_f32.astype(np.float32, copy=True)
-        # 仅切除过长的句首/句尾空白静音 (> -46dBFS，保留 105ms 自然起音空气与 100ms 自然收音衰减，绝不切伤首尾辅音)
+        # Trim outer silence only. Keep PCM contiguous between native packets.
         hop = max(64, int(self.sample_rate * 0.010))
         nf = full.size // hop
         if nf > 10:
             frames = full[: nf * hop].reshape(nf, hop)
             db = 20.0 * np.log10(np.sqrt(np.mean(frames * frames, axis=1) + 1e-12))
-            voiced = np.where(db > -46.0)[0]
+            voiced = np.where(db > trim_db)[0]
             if voiced.size > 0:
-                s_idx = max(0, int(voiced[0]) * hop - int(self.sample_rate * 0.105))
-                e_idx = min(full.size, (int(voiced[-1]) + 1) * hop + int(self.sample_rate * 0.100))
+                lead = int(self.sample_rate * (0.105 if last else 0.045))
+                s_idx = max(0, int(voiced[0]) * hop - lead) if first else 0
+                e_idx = min(full.size, (int(voiced[-1]) + 1) * hop + int(self.sample_rate * 0.100)) if last else full.size
                 if e_idx - s_idx > hop * 4:
                     full = full[s_idx:e_idx]
         # 15ms 余弦平滑淡入淡出 + 句尾自然换气间隔，彻底消除前端队列连续切句时的咔哒声、粘连感与突兀跳变
         fade_n = min(int(self.sample_rate * 0.015), full.size // 6)
         if fade_n > 8:
             curve = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))
-            full[:fade_n] *= curve
-            full[-fade_n:] *= curve[::-1]
+            if first:
+                full[:fade_n] *= curve
+            if last:
+                full[-fade_n:] *= curve[::-1]
         if tail_pause_sec > 0.01:
             full = np.concatenate([full, np.zeros(int(self.sample_rate * tail_pause_sec), dtype=np.float32)])
         pcm16 = (np.clip(full, -1.0, 1.0) * 32767.0).astype(np.int16)
@@ -566,32 +594,83 @@ class CosyVoice2Runtime:
         clean = normalize_roadtrip_chinese_text(text)
         if not clean or self.engine is None:
             return
+        if preset != "moss" and self.device == "cuda":
+            yield from self._stream_native(clean, preset)
+            return
         if preset == "moss":
-            clauses = self._split_natural_clauses(clean, min_chars=11, target_max=20, first_min_chars=6)
+            clauses = self._split_natural_clauses(clean, min_chars=8, target_max=18, first_min_chars=5)
         else:
             clauses = self._split_natural_clauses(clean, min_chars=10, target_max=22, first_min_chars=6)
         total = len(clauses)
         for idx, clause in enumerate(clauses):
             is_last = idx == total - 1
-            wav_b = self.synthesize_wav(clause, preset=preset, tail_pause_sec=0.15 if is_last else 0.05)
+            if preset == "moss":
+                if is_last:
+                    pause_s = 0.24
+                elif clause.endswith(("。", "！", "？", "!", "?")):
+                    pause_s = 0.30
+                else:
+                    pause_s = 0.18
+            else:
+                pause_s = 0.15 if is_last else 0.05
+            wav_b = self.synthesize_wav(clause, preset=preset, tail_pause_sec=pause_s, _already_split=True)
             if wav_b:
                 yield (wav_b, is_last)
 
-    def synthesize_wav(
-        self,
-        text: str,
-        preset: str = "xiaoyi",
-        speed_override: float | None = None,
-        tail_pause_sec: float = 0.15,
-    ) -> bytes:
-        clean = normalize_roadtrip_chinese_text(text)
-        if not clean or self.engine is None:
-            return b""
+    def _stream_native(self, clean: str, preset: str) -> Iterator[tuple[bytes, bool]]:
+        # Starlette may resume a sync generator on another thread. Keep the
+        # model lock and torch.inference_mode on one worker through teardown.
         spec = self.registered_presets.get(preset) or self.registered_presets["xiaoyi"]
-        spd = float(speed_override) if (speed_override and 0.7 <= speed_override <= 1.4) else float(spec["speed"])
+        events: SimpleQueue = SimpleQueue()
 
+        def produce() -> None:
+            try:
+                self._synthesize_single_f32(clean, spec, preset, 1.0, events.put)
+            except Exception as exc:
+                events.put(exc)
+            finally:
+                events.put(None)
+
+        job = self._stream_worker.submit(produce)
+        # Hold only the last 40 ms so the tail flag never needs a full
+        # chunk of lookahead. Never fade or pad internal PCM boundaries.
+        keep = int(self.sample_rate * 0.04)
+        pending = np.empty(0, dtype=np.float32)
+        first = True
+        try:
+            while True:
+                block = events.get()
+                if isinstance(block, Exception):
+                    if first:
+                        print(f"[CosyVoice2] stream failed: {block}")
+                        return
+                    print(f"[CosyVoice2] stream interrupted: {block}")
+                    return
+                if block is None:
+                    if pending.size:
+                        yield self._encode_pcm_wav(pending, tail_pause_sec=0.12, first=first), True
+                    return
+                pending = np.concatenate((pending, block))
+                if pending.size > 2 * keep:
+                    yield self._encode_pcm_wav(pending[:-keep], tail_pause_sec=0, first=first, last=False), False
+                    pending = pending[-keep:]
+                    first = False
+        finally:
+            job.cancel()  # Skip queued requests after a disconnect.
+
+    def _synthesize_single_f32(
+        self,
+        clean: str,
+        spec: dict[str, Any],
+        preset: str,
+        spd: float,
+        emit: Callable[[np.ndarray], None] | None = None,
+    ) -> np.ndarray | None:
         chunks: list[np.ndarray] = []
         with self._lock, torch.inference_mode():
+            # CosyVoice2 grows token_hop_len across chunks. Restore it per utterance.
+            model = self.engine.model
+            initial_hop = getattr(model, "token_hop_len", None)
             orig_sampling = getattr(self.engine.model.llm, "sampling", None)
             if preset == "moss" and orig_sampling is not None:
                 from cosyvoice.utils.common import ras_sampling  # type: ignore
@@ -609,7 +688,7 @@ class CosyVoice2Runtime:
                             "",
                             "",
                             zero_shot_spk_id=cache_id,
-                            stream=False,
+                            stream=emit is not None,
                             speed=spd,
                             text_frontend=False,
                         )
@@ -618,7 +697,7 @@ class CosyVoice2Runtime:
                             clean,
                             spec["instruct"],
                             spec["wav_path"],
-                            stream=False,
+                            stream=emit is not None,
                             speed=spd,
                             text_frontend=False,
                         )
@@ -626,7 +705,7 @@ class CosyVoice2Runtime:
                     gen = self.engine.inference_cross_lingual(
                         clean,
                         spec["wav_path"],
-                        stream=False,
+                        stream=emit is not None,
                         speed=spd,
                         text_frontend=False,
                     )
@@ -636,7 +715,7 @@ class CosyVoice2Runtime:
                         "",
                         "",
                         zero_shot_spk_id=cache_id,
-                        stream=False,
+                        stream=emit is not None,
                         speed=spd,
                         text_frontend=False,
                     )
@@ -645,7 +724,7 @@ class CosyVoice2Runtime:
                         clean,
                         spec["prompt_text"],
                         spec["wav_path"],
-                        stream=False,
+                        stream=emit is not None,
                         speed=spd,
                         text_frontend=False,
                     )
@@ -653,16 +732,94 @@ class CosyVoice2Runtime:
                 for out in gen:
                     arr = out["tts_speech"].detach().cpu().numpy().reshape(-1)
                     if arr.size > 0:
-                        chunks.append(arr)
+                        if emit is None:
+                            chunks.append(arr)
+                        else:
+                            emit(arr)
             finally:
+                if initial_hop is not None:
+                    model.token_hop_len = initial_hop
                 if preset == "moss" and orig_sampling is not None:
                     self.engine.model.llm.sampling = orig_sampling
 
         if not chunks:
-            return b""
+            return None
         full_audio = np.concatenate(chunks)
         if preset == "moss":
             full_audio = self._apply_moss_550w_postfx(full_audio)
+        return full_audio
+
+    def _trim_and_fade_f32(self, samples_f32: np.ndarray, trim_db: float = -46.0) -> np.ndarray:
+        full = samples_f32.astype(np.float32, copy=True)
+        hop = max(64, int(self.sample_rate * 0.010))
+        nf = full.size // hop
+        if nf > 10:
+            frames = full[: nf * hop].reshape(nf, hop)
+            db = 20.0 * np.log10(np.sqrt(np.mean(frames * frames, axis=1) + 1e-12))
+            voiced = np.where(db > trim_db)[0]
+            if voiced.size > 0:
+                s_idx = max(0, int(voiced[0]) * hop - int(self.sample_rate * 0.105))
+                e_idx = min(full.size, (int(voiced[-1]) + 1) * hop + int(self.sample_rate * 0.100))
+                if e_idx - s_idx > hop * 4:
+                    full = full[s_idx:e_idx]
+        fade_n = min(int(self.sample_rate * 0.015), full.size // 6)
+        if fade_n > 8:
+            curve = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))
+            full[:fade_n] *= curve
+            full[-fade_n:] *= curve[::-1]
+        return full
+
+    def synthesize_wav(
+        self,
+        text: str,
+        preset: str = "xiaoyi",
+        speed_override: float | None = None,
+        tail_pause_sec: float = 0.15,
+        _already_split: bool = False,
+    ) -> bytes:
+        clean = normalize_roadtrip_chinese_text(text)
+        if not clean or self.engine is None:
+            return b""
+        spec = self.registered_presets.get(preset) or self.registered_presets["xiaoyi"]
+        spd = float(speed_override) if (speed_override and 0.7 <= speed_override <= 1.4) else float(spec["speed"])
+
+        # MOSS 单包 /tts 也按自然标点子句插入清晰冷静停顿（逗号 180ms / 句号 300ms），不靠降速拉伸音素即可还原电影级播报节奏
+        if preset == "moss" and not _already_split:
+            clauses = self._split_natural_clauses(clean, min_chars=8, target_max=18, first_min_chars=5)
+            if len(clauses) > 1:
+                assembled: list[np.ndarray] = []
+                total = len(clauses)
+                for idx, clause in enumerate(clauses):
+                    c_clean = normalize_roadtrip_chinese_text(clause)
+                    if not c_clean:
+                        continue
+                    seg = self._synthesize_single_f32(c_clean, spec, preset, spd)
+                    if seg is None or seg.size == 0:
+                        continue
+                    seg = self._trim_and_fade_f32(seg, trim_db=-56.0)
+                    assembled.append(seg)
+                    if idx < total - 1:
+                        gap_s = 0.30 if clause.endswith(("。", "！", "？", "!", "?")) else 0.18
+                        assembled.append(np.zeros(int(self.sample_rate * gap_s), dtype=np.float32))
+                if not assembled:
+                    return b""
+                if tail_pause_sec > 0.01:
+                    assembled.append(np.zeros(int(self.sample_rate * tail_pause_sec), dtype=np.float32))
+                combined = np.concatenate(assembled)
+                pcm16 = (np.clip(combined, -1.0, 1.0) * 32767.0).astype(np.int16)
+                buf = io.BytesIO()
+                with wave.open(buf, "wb") as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(self.sample_rate)
+                    wf.writeframes(pcm16.tobytes())
+                return buf.getvalue()
+
+        full_audio = self._synthesize_single_f32(clean, spec, preset, spd)
+        if full_audio is None or full_audio.size == 0:
+            return b""
+        if preset == "moss":
+            return self._encode_pcm_wav(full_audio, tail_pause_sec=tail_pause_sec, trim_db=-56.0)
         return self._encode_pcm_wav(full_audio, tail_pause_sec=tail_pause_sec)
 
 
@@ -719,7 +876,7 @@ def post_tts(req: TTSRequest) -> Response:
 def main() -> None:
     global runtime_holder
     parser = argparse.ArgumentParser(description="TibetCopilot Local CosyVoice2-0.5B RTX 4090 Server")
-    parser.add_argument("--host", type=str, default="127.0.0.1")
+    parser.add_argument("--host", type=str, default="0.0.0.0")
     parser.add_argument("--port", type=int, default=9880)
     parser.add_argument("--model-dir", type=str, default=str(DEFAULT_WEIGHTS_DIR))
     args = parser.parse_args()

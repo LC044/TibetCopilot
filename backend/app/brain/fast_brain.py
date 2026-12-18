@@ -36,8 +36,25 @@ from .persona import (
     extract_emotion_and_clean,
 )
 
-# 首句短分句切分器：首句满 8 字遇到逗号/顿号立即切出送 TTS，把首音开口延迟压缩 50%+
-FIRST_CLAUSE_SPLIT_RE = re.compile(r"(?<=[，、。！？!?；;~\n])")
+# Skip short interjections and numeric thousands separators.
+FIRST_CLAUSE_END = re.compile(r"[，：]|,(?!\d)")
+
+
+def split_speech_buffer(buf: str, first: bool) -> tuple[list[str], str]:
+    parts = SENTENCE_SPLIT_RE.split(buf)
+    ready, tail = parts[:-1], parts[-1]
+    if first:
+        start = ready[0] if ready else tail
+        for match in FIRST_CLAUSE_END.finditer(start):
+            if len(clean_for_speech(start[:match.start()])) >= 6:
+                cut = match.end()
+                if ready:
+                    ready[:1] = [start[:cut], start[cut:]]
+                else:
+                    ready, tail = [start[:cut]], start[cut:]
+                break
+    return [text for part in ready if (text := clean_for_speech(part))], tail
+
 
 # 智能工具按需挂载 + 口语祈使句安全兜底：既保证纯闲聊零工具首包极速，又彻底消除换种口语表达就漏挂工具的盲区！
 TOOL_INTENT_TRIGGER_RE = re.compile(
@@ -457,6 +474,7 @@ class FastBrain:
                 http_client=http_client,
             )
 
+            sys_prompt += "\n首句尽量用六到十二个字直接回应，先说重点，再按需补充。不要复述历史里的打断标记。"
             messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             messages.extend(working_context)
 
@@ -537,31 +555,18 @@ class FastBrain:
                     continue
                 buf += token
 
-                if not emotion_dispatched and ("]" in buf or len(buf) > 16):
+                plain = bool(buf.strip()) and not buf.lstrip().startswith(("[", "<", "【"))
+                if not emotion_dispatched and (plain or "]" in buf or len(buf) > 16):
                     emo, buf = extract_emotion_and_clean(buf)
                     emotion_dispatched = True
                     if on_emotion:
                         await on_emotion(emo, provider_tag)
 
                 if emotion_dispatched:
-                    # 常规整句 (<=36字) 保持按句号/问号/感叹号整句上屏，避免一句话播到逗号时屏幕字幕突兀跳成下半句（底层 :9880 已自动按 6~10 字首子句流式发声）；
-                    # 仅当首句超过 36 字仍无句末标点时才启用逗号软切兜底。
-                    use_first_clause = not first_clause_yielded and len(buf) >= 36
-                    splitter = FIRST_CLAUSE_SPLIT_RE if use_first_clause else SENTENCE_SPLIT_RE
-                    parts = splitter.split(buf)
-                    if len(parts) > 1:
-                        if use_first_clause:
-                            clean_s = clean_for_speech("".join(parts[:-1]))
-                            if clean_s:
-                                first_clause_yielded = True
-                                yield clean_s
-                        else:
-                            for p in parts[:-1]:
-                                clean_s = clean_for_speech(p)
-                                if clean_s:
-                                    first_clause_yielded = True
-                                    yield clean_s
-                        buf = parts[-1]
+                    ready, buf = split_speech_buffer(buf, first=not first_clause_yielded)
+                    for sentence in ready:
+                        first_clause_yielded = True
+                        yield sentence
 
             if tool_calls_acc:
                 tool_results = []

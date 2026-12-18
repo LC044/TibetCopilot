@@ -3100,7 +3100,7 @@ onUnmounted(() => {
                   <label class="form-field">
                     <span>语音合成主力路由策略</span>
                     <select v-model="enginesForm.tts.preferred_engine">
-                      <option value="auto">智能多级自动优选（远程CosyVoice2 → 火山豆包 → Edge → 本地Kokoro）</option>
+                      <option value="auto">自动（默认晓伊优先本地 Kokoro 极速回复，其他音色优先 CosyVoice2）</option>
                       <option value="local_offline">纯本地离线直出（0 网络等待 · NAS / 弱网极速稳定推荐）</option>
                       <option value="edge_neural">微软 Edge Neural 优先（免 Key 神经语音，超时自动回退本地）</option>
                       <option value="volc_bigtts">火山引擎豆包 BigTTS 优先（超低延迟流式语音，断网回退本地）</option>

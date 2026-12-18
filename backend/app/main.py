@@ -1742,7 +1742,7 @@ class CopilotOrchestrator:
                         )
                         live_override = "moss" if now_moss else None
                         live_takeover = bool(now_moss and self.tts.voice_preset != "moss")
-                        # 首句文字一出来 (<350ms) 先即时上屏消除视觉等待感
+                        # 首句先上屏，后续字幕跟随播放队列
                         if s_idx == 0:
                             effective_style = live_override if live_override else self.tts.voice_preset
                             await self.broadcast(
@@ -2032,14 +2032,31 @@ async def post_test_tts_engine(req: TTSTestRequest) -> dict[str, Any]:
     used_mime = "audio/wav"
     used_prov = ""
     try:
+        # Report first-packet latency but let the user audition the entire WAV.
         async for audio_b, mime, prov in temp_tts.synthesize_sentence_stream(req.text, network_tier="L1"):
-            if audio_b:
-                chunks.append(audio_b)
-                used_mime = mime.split(";")[0]
-                used_prov = prov
+            if not audio_b:
+                continue
+            if not chunks:
+                latency_ms = int((_time.perf_counter() - t0) * 1000)
+            chunks.append(audio_b)
+            used_mime = mime.split(";")[0]
+            used_prov = prov
+            if ";part=1" not in mime:
                 break
-        latency_ms = int((_time.perf_counter() - t0) * 1000)
+        if len(chunks) > 1 and used_mime == "audio/wav":
+            import io
+            import wave
+
+            merged = io.BytesIO()
+            with wave.open(merged, "wb") as dest:
+                for idx, packet in enumerate(chunks):
+                    with wave.open(io.BytesIO(packet), "rb") as src:
+                        if idx == 0:
+                            dest.setparams(src.getparams())
+                        dest.writeframesraw(src.readframes(src.getnframes()))
+            chunks = [merged.getvalue()]
         if not chunks:
+            latency_ms = int((_time.perf_counter() - t0) * 1000)
             return {"ok": False, "latency_ms": latency_ms, "error": "未生成有效音频，请检查所选语音引擎或下载离线 Kokoro 模型"}
         return {
             "ok": True,

@@ -16,6 +16,7 @@ import gzip
 import io
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -135,7 +136,7 @@ class TTSRouter:
             "kokoro_sid": meta["kokoro_sid"],
             "offline_engine": (
                 "cosyvoice2_gpu"
-                if self.cosyvoice_ready
+                if self.cosyvoice_ready and not self._prefer_fast_voice(self.voice_preset)
                 else ("kokoro_v1" if self._is_kokoro else "sherpa_vits")
             ),
         }
@@ -358,7 +359,7 @@ class TTSRouter:
         return self._cosy_http
 
     async def _stream_cosyvoice2_chunks(self, clean_text: str, active_preset: str) -> AsyncIterator[tuple[bytes, str]]:
-        """优先连接本地 `/tts_stream` 长度帧协议实现 ~450ms 首包分片流式下发，兼容旧版单包 `/tts`。"""
+        """优先连接本地 `/tts_stream` 长度帧协议分片流式下发，兼容旧版单包 `/tts`。"""
         base_target = (self.custom_remote_tts_url or self.local_cosyvoice_url or "").strip()
         if not base_target:
             return
@@ -422,6 +423,27 @@ class TTSRouter:
             self.cosyvoice_ready = False
             self._cosy_retry_after_mono = now + 10.0
 
+    def _prefer_fast_voice(self, preset: str) -> bool:
+        return (
+            self.preferred_engine == "auto"
+            and preset == "xiaoyi"
+            and not self.custom_remote_tts_url
+            and self.sherpa_tts_ready
+            and self._is_kokoro
+        )
+
+    @staticmethod
+    def _speech_phrases(text: str) -> list[str]:
+        # Bound the synthesis time of follow-up phrases without splitting numbers.
+        phrases = []
+        start = 0
+        for match in re.finditer(r"[，；：]|,(?!\d)", text):
+            if match.end() - start >= 9 and len(text) - match.end() >= 6:
+                phrases.append(text[start:match.end()])
+                start = match.end()
+        phrases.append(text[start:])
+        return phrases
+
     async def synthesize_sentence_stream(
         self,
         text: str,
@@ -430,7 +452,7 @@ class TTSRouter:
     ) -> AsyncIterator[tuple[bytes, str, str]]:
         """
         合成单句语音并以流式块产出 (audio_bytes, mime_type, provider_name)。
-        优先级：本机 RTX 4090 CosyVoice2-0.5B 超拟真流式引擎 (全离线可用) -> 火山引擎豆包 BigTTS -> Edge Neural -> 本地 Kokoro v1.0 保底。
+        自动模式下默认晓伊优先本地 Kokoro，其他音色或显式配置保留原路由。
         """
         clean = text.strip()
         if not clean:
@@ -440,6 +462,24 @@ class TTSRouter:
         spoken_text = self.lexicon.apply(clean)
         active_preset = voice_override if (voice_override in VOICE_PRESET_MAP) else self.voice_preset
         pref = self.preferred_engine
+
+        # Keep one voice throughout a turn. Explicit remote and character voices
+        # retain their routing. Only the final packet acknowledges the sentence.
+        if self._prefer_fast_voice(active_preset):
+            phrases = self._speech_phrases(spoken_text)
+            for idx, phrase in enumerate(phrases):
+                try:
+                    wav = await asyncio.to_thread(self._run_sherpa_tts, phrase, active_preset)
+                except Exception:
+                    wav = b""
+                if not wav:
+                    if idx:
+                        return
+                    break
+                last = idx == len(phrases) - 1
+                yield wav, "audio/wav" if last else "audio/wav;part=1", "local_sherpa_onnx"
+                if last:
+                    return
 
         # 若用户在设置中显式锁定「纯本地离线直出 (local_offline)」，跳过一切远端/云端等待 0ms 直达本地 Kokoro
         if pref == "local_offline":
