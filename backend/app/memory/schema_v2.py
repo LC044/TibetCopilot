@@ -153,6 +153,16 @@ CREATE TABLE IF NOT EXISTS timelapse_frames (
 
 CREATE INDEX IF NOT EXISTS idx_timelapse_trip_time ON timelapse_frames(trip_id, trip_day, captured_at);
 
+CREATE TABLE IF NOT EXISTS companion_notes (
+    id INTEGER PRIMARY KEY,
+    trip_id TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    body TEXT NOT NULL,
+    UNIQUE(trip_id, day, kind, tag)
+);
+
 CREATE TABLE IF NOT EXISTS timeline_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL,

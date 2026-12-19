@@ -198,6 +198,7 @@ import type { MouthVowels } from '../composables/useCopilotWs'
 Live2DModel.registerTicker(PIXI.Ticker)
 
 const props = defineProps<{
+  parkingPose?: string
   avatarId: Exclude<AvatarModelId, 'moss_core'>
   emotion: 'happy' | 'excited' | 'care' | 'warn' | 'thinking' | 'calm'
   status: 'idle' | 'listening' | 'thinking' | 'speaking'
@@ -215,6 +216,9 @@ const isLoading = ref(true)
 const renderError = ref(false)
 
 let app: PIXI.Application | null = null
+watch(() => [props.parkingPose, props.status], () => {
+  if (app) app.ticker.maxFPS = props.parkingPose === 'rest' && props.status !== 'speaking' ? 10 : 0
+})
 let currentModel: any = null
 let resizeObserver: ResizeObserver | null = null
 let loadToken = 0
@@ -384,6 +388,8 @@ function bindLive2dRealtimeHooks(model: any) {
   const angleYParam = pickParam('ParamAngleY', 'PARAM_ANGLE_Y')
   const hasEyeSmile = paramIds.includes('ParamEyeLSmile')
 
+  const eyeParams = [pickParam('ParamEyeLOpen', 'PARAM_EYE_L_OPEN'), pickParam('ParamEyeROpen', 'PARAM_EYE_R_OPEN')].filter(Boolean)
+  let welcomeStart = 0
   let smoothTiltZ = 0
   let smoothNodY = 0
 
@@ -443,6 +449,24 @@ function bindLive2dRealtimeHooks(model: any) {
       const t = performance.now() * 0.008
       targetY = Math.sin(t * 1.2) * openVal * 7
       targetZ = Math.cos(t * 0.75) * openVal * 5
+    }
+
+    if (props.parkingPose !== 'welcome') welcomeStart = 0
+    if (props.parkingPose === 'welcome' && !welcomeStart) welcomeStart = performance.now()
+    if (!speaking && props.status !== 'thinking' && props.status !== 'listening') {
+      const seconds = performance.now() / 1000
+      if (props.parkingPose === 'rest') {
+        for (const eye of eyeParams) core.setParameterValueById(eye, 0.06)
+        targetY = -12 + 1.4 * Math.sin(seconds * 1.45)
+        targetZ = -7
+      } else if (props.parkingPose === 'wait') {
+        targetZ = 5 * Math.sin(seconds * 0.7)
+        targetY = 2 + 3 * Math.cos(seconds * 0.48)
+      } else if (welcomeStart) {
+        const t = (performance.now() - welcomeStart) / 1000
+        targetY = 12 * Math.sin(t * 6) * Math.exp(-t * 0.9)
+        targetZ = 7 * Math.exp(-t * 0.75)
+      }
     }
 
     smoothTiltZ += (targetZ - smoothTiltZ) * 0.14
@@ -525,6 +549,7 @@ function initPixiStage() {
       autoDensity: true,
       resolution: Math.min(window.devicePixelRatio || 1, 2),
     })
+    app.ticker.maxFPS = props.parkingPose === 'rest' ? 10 : 0
     el.appendChild(app.view as HTMLCanvasElement)
   } catch {
     isLoading.value = false

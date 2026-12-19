@@ -24,11 +24,15 @@ class ActiveAssistantTurn:
     acked_texts: dict[int, str] = field(default_factory=dict)
     was_interrupted: bool = False
     finalized: bool = False
+    require_ack: bool = False
 
     def planned_full_text(self) -> str:
         return "".join(self.planned_sentences).strip()
 
     def effective_spoken_text(self) -> str:
+        if self.require_ack:
+            return "".join(self.planned_sentences[i] for i in sorted(self.acked_indices)
+                           if 0 <= i < len(self.planned_sentences)).strip()
         if not self.was_interrupted:
             return self.planned_full_text()
 
@@ -104,10 +108,10 @@ class WorkingMemory:
             conn.commit()
         return uid
 
-    def begin_assistant_turn(self, trip_day: int) -> str:
+    def begin_assistant_turn(self, trip_day: int, *, require_ack: bool = False) -> str:
         self.finalize_active_turn()
         uid = f"a_{uuid.uuid4().hex[:10]}"
-        self._active_turn = ActiveAssistantTurn(turn_uid=uid, trip_day=trip_day)
+        self._active_turn = ActiveAssistantTurn(turn_uid=uid, trip_day=trip_day, require_ack=require_ack)
         return uid
 
     def add_planned_sentence(self, turn_uid: str, sentence: str) -> int:
@@ -151,6 +155,8 @@ class WorkingMemory:
         if not planned:
             return None
         spoken = t.effective_spoken_text()
+        if t.require_ack and not spoken:
+            return None
 
         self._turns.append({"role": "assistant", "content": spoken})
         if len(self._turns) > self.max_turns * 2:

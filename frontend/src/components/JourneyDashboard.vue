@@ -92,6 +92,40 @@ const trackPoints = ref<TrackPointItem[]>([])
 const events = ref<any[]>([])
 const capsules = ref<any[]>([])
 const chronicles = ref<any[]>([])
+const parking = ref<{
+  label: string; duration: number
+  stats: { drive: number; stopped: number; rests: number; scenic: number; longest: number; visits: number }
+  spot?: { lat: number; lng: number; place: string; day: number; highlight: number; pictures: number }
+} | null>(null)
+const finder = ref('')
+function minutes(seconds: number) {
+  const n = Math.floor(seconds / 60)
+  return n < 60 ? n + ' 分钟' : Math.floor(n / 60) + ' 小时 ' + n % 60 + ' 分钟'
+}
+function locateCar() {
+  const spot = parking.value?.spot
+  if (!spot?.day) return
+  if (!navigator.geolocation) {
+    finder.value = '定位不可用，可查看下方停车坐标'
+    return
+  }
+  finder.value = '正在获取本机位置…'
+  navigator.geolocation.getCurrentPosition(({ coords }) => {
+    if (spot !== parking.value?.spot) return
+    const north = (spot.lat - coords.latitude) * 111195
+    const east = (spot.lng - coords.longitude) * 111195 * Math.cos(coords.latitude * Math.PI / 180)
+    const dir = ['北', '东北', '东', '东南', '南', '西南', '西', '西北']
+    const angle = Math.round(Math.atan2(east, north) * 4 / Math.PI)
+    const meters = Math.round(Math.hypot(north, east))
+    finder.value = meters < Math.max(coords.accuracy, 10) ? '已在停车点定位误差范围内'
+      : `停车点在${dir[(angle + 8) % 8]}侧，直线约 ${meters} 米（本机精度 ±${Math.ceil(coords.accuracy)} 米）`
+  }, () => { finder.value = '定位不可用，可查看下方停车坐标' }, { enableHighAccuracy: true, timeout: 8000 })
+}
+const companion = ref<{
+  day: number; diary: string; radio: boolean; game: boolean; preference: string; pace: number
+  wish: { title: string; done: boolean; evidence: number[] }
+  badges: { name: string; evidence: string }[]
+} | null>(null)
 const companionMemories = ref<any[]>([])
 const customTriggers = ref<any[]>([])
 const timelapseFrames = ref<TimelapseFrameItem[]>([])
@@ -120,7 +154,7 @@ const typeFilter = ref<string>('all')
 const inspectedEvent = ref<any | null>(null)
 const inspectedVerbatim = ref<Array<{ created_at: string; role: string; spoken_text: string }>>([])
 const inspectedPhotoUrl = ref<string>('')
-const mediaShelfTab = ref<'timelapse' | 'ledger' | 'capsules' | 'chronicles'>('timelapse')
+const mediaShelfTab = ref<'timelapse' | 'ledger' | 'capsules' | 'chronicles' | 'buddy'>('timelapse')
 const starredFrameIds = reactive<Set<number>>(new Set())
 const zoomedImage = ref<{ url: string; title: string } | null>(null)
 
@@ -179,6 +213,9 @@ async function fetchDashboard() {
       events.value = data.events || []
       capsules.value = data.capsules || []
       chronicles.value = data.chronicles || []
+      parking.value = data.parking || null
+      finder.value = ''
+      companion.value = data.companion || null
       companionMemories.value = data.companion_memories || []
       customTriggers.value = data.custom_triggers || []
       timelapseFrames.value = data.timelapse_frames || []
@@ -596,6 +633,9 @@ onUnmounted(() => {
               >
                 📚 跨天编年史 ({{ chronicles.length }})
               </button>
+              <button class="day-chip" :class="{ active: mediaShelfTab === 'buddy' }" @click="mediaShelfTab = 'buddy'">
+                副驾日记
+              </button>
             </div>
           </div>
 
@@ -830,6 +870,48 @@ onUnmounted(() => {
             </div>
           </div>
 
+          <div v-else-if="mediaShelfTab === 'buddy'" class="chron-list">
+            <template v-if="companion">
+              <article class="chron-box">
+                <strong>第 {{ companion.day }} 天 · 我的同行日记</strong>
+                <p>{{ companion.diary }}</p>
+                <p>{{ companion.wish.done ? '✓ 愿望达成' : '今日心愿' }} · {{ companion.wish.title }}</p>
+                <span v-if="companion.wish.evidence.length" class="kpi-sub">
+                  时间轴记录 #{{ companion.wish.evidence.join('、#') }}
+                </span>
+              </article>
+              <article v-if="parking" class="chron-box">
+                <strong>第 {{ companion.day }} 天 · 行驶与停留</strong>
+                <p>行驶 {{ minutes(parking.stats.drive) }} · 停车 {{ minutes(parking.stats.stopped) }}</p>
+                <p>停留 {{ parking.stats.visits }} 次 · 有效休息 {{ parking.stats.rests }} 次 · 观景 {{ minutes(parking.stats.scenic) }}</p>
+                <p>最长连续驾驶 {{ minutes(parking.stats.longest) }} · 行驶占比 {{ Math.round(parking.stats.drive * 100 / Math.max(1, parking.stats.drive + parking.stats.stopped)) }}%</p>
+              </article>
+              <article v-if="parking?.spot?.day" class="chron-box">
+                <strong>最近停车点 · 第 {{ parking.spot.day }} 天 · {{ parking.spot.place }}</strong>
+                <p>{{ parking.spot.lat.toFixed(6) }}, {{ parking.spot.lng.toFixed(6) }}</p>
+                <button class="dash-action-btn" @click="locateCar">从本机位置找车</button>
+                <p v-if="finder">{{ finder }}</p>
+                <template v-if="parking.spot.highlight">
+                  <p>驻车摄影 · 从 {{ parking.spot.pictures }} 张影像中选出</p>
+                  <img :src="`/api/media/timelapse/${parking.spot.highlight}`" alt="驻车精选画面"
+                    style="width:100%;max-height:210px;object-fit:contain;cursor:zoom-in"
+                    @click="zoomedImage = { url: '/api/media/timelapse/' + parking.spot.highlight, title: parking.spot.place }" />
+                </template>
+              </article>
+              <article class="chron-box">
+                <strong>旅途成就 · {{ companion.badges.length }}</strong>
+                <p v-for="badge in companion.badges" :key="badge.name">{{ badge.name }} · {{ badge.evidence }}</p>
+                <p v-if="!companion.badges.length">第一张沿途照片会解锁第一枚徽章。</p>
+              </article>
+              <article class="chron-box">
+                <strong>当前陪伴 · {{ companion.preference }} · 间隔 ×{{ companion.pace }}</strong>
+                <p>{{ companion.radio ? '电台已开启，可说「关闭电台」' : '说「打开公路电台」收听沿途短讯' }}</p>
+                <p>{{ companion.game ? '游戏进行中，可说「换一题」或「结束游戏」' : '说「玩个游戏」开始二选一，或说「旅行关键词」' }}</p>
+                <p>可说「少说一点」「多聊一点」或「恢复默认频率」。</p>
+              </article>
+            </template>
+            <div v-else class="empty-hint">正在等旅伴同步日记</div>
+          </div>
           <div v-else class="chron-list">
             <div v-if="chronicles.length === 0" class="empty-hint">首日行程进行中，次日自动结算《Day N 编年史》</div>
             <div v-for="ch in chronicles" :key="ch.trip_day" class="chron-box">

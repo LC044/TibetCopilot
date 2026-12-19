@@ -36,6 +36,7 @@ const {
   voiceprint,
   wakeword,
   blackboard,
+  parking,
   climb30m,
   routeContext,
   altitudeHistory,
@@ -163,9 +164,10 @@ async function toggleQuiet() {
     @trip-switched="refreshMemoryOverview"
   />
 
-  <main v-else class="cockpit-grid" @pointerdown="ensureAudioContext">
+  <main v-else class="cockpit-grid" :class="{ resting: parking.pose === 'rest' }" @pointerdown="ensureAudioContext">
     <!-- 左屏 44%: 纯净数字人舞台 + 底部语音对讲坞 (支持独立滚动，绝不裁切) -->
     <AvatarStage
+      :parking-pose="parking.pose"
       :avatar-model-id="avatarModelId"
       :personality-preset="personalityPreset"
       :emotion="avatarEmotion"
@@ -217,6 +219,11 @@ async function toggleQuiet() {
             <HudIcon :name="unifiedLinkBadge.icon" :size="14" />
             <span>{{ unifiedLinkBadge.text }}</span>
           </button>
+          <span v-if="parking.degraded || parking.phase !== 'driving'" class="parking-pill">
+            {{ parking.degraded ? '驻车同步暂缓' : parking.reason || parking.label }}
+            <template v-if="parking.alarm_left"> · 还剩 {{ Math.ceil(parking.alarm_left / 60) }} 分钟</template>
+            <template v-else-if="parking.duration >= 60"> · {{ Math.floor(parking.duration / 60) }} 分钟</template>
+          </span>
           <span v-if="blackboard.cognitive_load === 'high'" class="hazard-pill">
             <HudIcon name="alert" :size="13" />
             <span>弯道静默</span>
@@ -228,6 +235,20 @@ async function toggleQuiet() {
             <HudIcon name="stop" :size="14" />
             <span>打断</span>
           </button>
+          <WindowSnap
+            :snapshot="latestSnapshot"
+            :trip-day="blackboard.trip_day"
+            :capsules="capsules"
+            :chronicles="chronicles"
+            :companion-memories="companionMemories"
+            :timeline-events="timelineEvents"
+            :custom-triggers="customTriggers"
+            :scenarios="scenarios"
+            :current-scenario="telemetry.scenario_name"
+            :forced-tier="telemetry.forced_network_tier"
+            @snap-ask="(slots) => { notifySpeechOnset(); sendUserText('帮我拍张照看看现在窗外是什么风景和路况！', true, slots) }"
+            @refresh-memory="refreshMemoryOverview"
+          />
           <button
             class="ctrl-btn dash-btn"
             title="打开全屏旅途足迹、海拔剖面、事件检索与延时摄影看板"
@@ -268,7 +289,7 @@ async function toggleQuiet() {
         @trip-updated="refreshMemoryOverview"
       />
 
-      <!-- 极简三卡片领航仪表 -->
+      <!-- 极简双卡片领航仪表（海拔车速 / 前方路书；手账与抓拍收进顶栏小按钮） -->
       <div class="cards-stack">
         <TelemetryHud
           :altitude-m="telemetry.altitude_m"
@@ -296,27 +317,18 @@ async function toggleQuiet() {
           :no-photo-zone="routeContext.no_photo_zone"
           :daylight-window="routeContext.daylight_window"
         />
-
-        <WindowSnap
-          :snapshot="latestSnapshot"
-          :trip-day="blackboard.trip_day"
-          :capsules="capsules"
-          :chronicles="chronicles"
-          :companion-memories="companionMemories"
-          :timeline-events="timelineEvents"
-          :custom-triggers="customTriggers"
-          :scenarios="scenarios"
-          :current-scenario="telemetry.scenario_name"
-          :forced-tier="telemetry.forced_network_tier"
-          @snap-ask="(slots) => { notifySpeechOnset(); sendUserText('帮我拍张照看看现在窗外是什么风景和路况！', true, slots) }"
-          @refresh-memory="refreshMemoryOverview"
-        />
       </div>
     </section>
   </main>
 </template>
 
 <style scoped>
+.cockpit-grid.resting { filter: brightness(.32); }
+.cockpit-grid.resting:focus-within, .cockpit-grid.resting:hover { filter: brightness(.68); }
+.parking-pill {
+  background: #10262a; color: #95e8da; padding: 6px 10px; font-size: 14px;
+  font-weight: 600; border-radius: 999px; white-space: nowrap;
+}
 .cockpit-grid {
   display: grid;
   grid-template-columns: 44fr 56fr;

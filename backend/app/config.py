@@ -85,6 +85,12 @@ class Settings(BaseSettings):
     llm_first_token_timeout_sec: float = 8.5
     silence_trigger_minutes: float = 15.0
     fatigue_driving_minutes: float = 90.0
+    parking_brief_sec: int = 15
+    parking_visit_sec: int = 180
+    parking_extended_sec: int = 900
+    parking_long_sec: int = 3600
+    parking_rest_sec: int = 1200
+    parking_resume_sec: int = 8
     geofence_radius_km: float = 3.0
 
     @staticmethod

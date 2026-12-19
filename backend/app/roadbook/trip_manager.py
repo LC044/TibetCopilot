@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from PIL import Image, ImageStat
+from PIL import Image, ImageChops, ImageStat
 
 from ..memory.schema_v2 import connect_memory_db, ensure_agent_v2_schema
 from ..sensors.camera_service import build_gps_exif_bytes
@@ -1291,6 +1291,7 @@ class TripManager:
         today_str = time.strftime("%Y-%m-%d")
         dep_date = (started_date or today_str).strip() or today_str
         with connect_memory_db(self.db_path) as conn:
+            conn.execute("DELETE FROM companion_notes WHERE trip_id = ?", (trip_id,))
             conn.execute("DELETE FROM dialogue_turns WHERE trip_id = ?", (trip_id,))
             conn.execute(
                 "DELETE FROM capsule_media WHERE capsule_id IN (SELECT id FROM memory_capsules WHERE trip_id = ?)",
@@ -1921,6 +1922,7 @@ class BlackboxArchiver:
         self._last_lng: float = 0.0
         self._last_heading: float = 0.0
         self._stationary_since_mono: float | None = None
+        self._parking_reference = None
 
         self._last_timelapse_mono: float = 0.0
         self.latest_timelapse_path: str = ""
@@ -1961,8 +1963,8 @@ class BlackboxArchiver:
         speed = float(telemetry.get("speed_kmh") or 0.0)
         heading = float(telemetry.get("heading_deg") or 0.0)
         sats = int(telemetry.get("satellites") or 0)
-        src = str(telemetry.get("source") or "mock_g318")
-        is_sim = 0 if src in ("phone_push", "serial") else 1
+        src = str(telemetry.get("gps_source") or telemetry.get("source") or "mock_g318")
+        is_sim = 0 if src in ("phone_push", "serial", "usb_serial") else 1
 
         if self._last_gps_trip != trip_id or self._last_gps_mono <= 0.0:
             should_write = True
@@ -2092,6 +2094,7 @@ class BlackboxArchiver:
         archive_dir_override: str = "",
         interval_sec: int = 20,
         moving_only: bool = False,
+        parking_key: str = "",
         skip_dark_frames: bool = True,
         no_photo_zone: bool = False,
         min_free_gb: float = 2.0,
@@ -2138,6 +2141,18 @@ class BlackboxArchiver:
             self._last_timelapse_mono = mono
             return None
 
+        score = 0.0
+        if parking_key:
+            sample = img.convert("RGB").resize((48, 27))
+            previous = self._parking_reference
+            if previous and previous[0] == parking_key:
+                change = sum(ImageStat.Stat(ImageChops.difference(sample, previous[1])).mean) / 3
+                if change < 9:
+                    self._last_timelapse_mono = mono
+                    return None
+            self._parking_reference = (parking_key, sample)
+            lum = ImageStat.Stat(sample.convert("L"))
+            score = lum.stddev[0] - abs(lum.mean[0] - 125) * 0.35
         root = self.resolve_archive_root(archive_dir_override)
         self.enforce_disk_quota(
             trip_id=trip_id,
@@ -2191,6 +2206,7 @@ class BlackboxArchiver:
         self.latest_timelapse_mono = mono
         return {
             "id": frame_id,
+            "score": score,
             "trip_id": trip_id,
             "trip_day": int(trip_day),
             "camera_slot": target_slot,

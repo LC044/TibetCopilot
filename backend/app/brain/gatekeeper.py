@@ -20,6 +20,8 @@ from ..memory import MemoryRecallEngine, TimelineService, connect_memory_db
 from ..roadbook import RoadbookRepository, evaluate_daylight_and_pass_window, haversine_km
 from ..roadbook.trip_manager import OFFLINE_CHINA_GEO_DICT
 
+from .playback import Playback, when_heard
+
 PriorityTier = Literal["P0", "P1", "P2"]
 
 
@@ -30,6 +32,7 @@ class ProactiveCandidate:
     prompt: str
     auto_photo: bool = False
     created_mono: float = 0.0
+    on_heard: Callable[[], None] | None = None
 
 
 class AttentionGatekeeper:
@@ -39,7 +42,7 @@ class AttentionGatekeeper:
         blackboard: WorldStateBlackboard,
         roadbook: RoadbookRepository,
         recall_engine: MemoryRecallEngine,
-        on_dispatch: Callable[[str, PriorityTier, str, bool], Awaitable[None]],
+        on_dispatch: Callable[[str, PriorityTier, str, bool], Awaitable[Playback | bool | None]],
         timeline_service: TimelineService | None = None,
         ledger_service: Any | None = None,
         is_moss_fn: Callable[[], bool] | None = None,
@@ -54,6 +57,14 @@ class AttentionGatekeeper:
         self._is_moss_fn = is_moss_fn or (lambda: False)
         self.proactivity_level: str = "standard_buddy"
 
+        self.parking = None
+        self.companion = None
+        self.reset_session()
+
+    def reset_session(self) -> None:
+        self.last_topic_mono = 0.0
+        self.last_chat_mono = 0.0
+        self._departure_logged = set()
         self.last_user_active_mono: float = time.monotonic()
         self.last_proactive_mono: float = 0.0
         self.awaiting_user_reply_since: float = 0.0
@@ -70,12 +81,17 @@ class AttentionGatekeeper:
         self._meal_prompted_slots: set[str] = set()
         self._sunset_prompted_days: set[str] = set()
         self._pending_p1: ProactiveCandidate | None = None
+        self._next_story_check = 0.0
+        self._last_driving_min = 0.0
 
         self._running = False
         self._task: asyncio.Task[None] | None = None
 
     def mark_user_active(self, now_mono: float | None = None) -> None:
         mono = now_mono if now_mono is not None else time.monotonic()
+        self.refresh_unanswered_backoff(mono)
+        if self.companion and self.awaiting_user_reply_since:
+            self.companion.feedback(True)
         self.last_user_active_mono = mono
         # 车主主动开口或回应，立即重置 P2 未回应指数退避计数！
         self.awaiting_user_reply_since = 0.0
@@ -89,6 +105,8 @@ class AttentionGatekeeper:
         mono = now_mono if now_mono is not None else time.monotonic()
         if self.awaiting_user_reply_since > 0 and mono >= self.awaiting_user_reply_since:
             if (mono - self.awaiting_user_reply_since) >= 45.0:
+                if self.companion:
+                    self.companion.feedback(False)
                 self.unanswered_p2_streak = min(3, self.unanswered_p2_streak + 1)
                 self.awaiting_user_reply_since = 0.0
         return self.unanswered_p2_streak
@@ -98,13 +116,18 @@ class AttentionGatekeeper:
         priority: PriorityTier,
         now_mono: float | None = None,
         min_gap_sec: float = 35.0,
+        kind: str = "",
     ) -> bool:
         """供 Gatekeeper 与 VisionScout 统一仲裁：当前瞬间是否允许向单人主驾发起主动语音。"""
         mono = now_mono if now_mono is not None else time.monotonic()
         self.refresh_unanswered_backoff(mono)
         if priority == "P0":
             return True
-        if mono < self.quiet_until_mono:
+        if self.parking and self.parking.sleeping and kind != "parking_alarm":
+            return False
+        if priority == "P2" and self.parking and self.parking.suppress_chat:
+            return False
+        if mono < self.quiet_until_mono and kind != "parking_alarm":
             return False
 
         eff_user = self._effective_last_user_mono(mono)
@@ -114,25 +137,38 @@ class AttentionGatekeeper:
         if priority == "P1":
             if self.blackboard.cognitive_load == "high":
                 return False
-            return (mono - eff_proactive) >= min(25.0, min_gap_sec)
+            return kind == "parking_alarm" or (mono - eff_proactive) >= min(25.0, min_gap_sec)
 
         # P2 闲聊/风景发现：安静档、中/高驾驶负荷或最小间隔未满时严格静默
-        if self.proactivity_level == "quiet_guard" or self.blackboard.cognitive_load != "low":
+        if not self.load_allows(kind) or self.proactivity_level == "quiet_guard":
+            return False
+        if self.companion and mono < self.companion.rest_until:
+            return False
+        scale = self.companion.pace if self.companion else 1
+        gap = 60 if self.proactivity_level == "lively_bestie" else 100
+        if 0 < self.last_chat_mono <= mono and mono - self.last_chat_mono < gap * scale * (1 + self.unanswered_p2_streak):
             return False
         return recent_gap >= min_gap_sec
+
+    def load_allows(self, kind: str) -> bool:
+        bb = self.blackboard
+        return bb.cognitive_load == "low" or (
+            kind == "road_radio" and bb.cognitive_load == "medium" and bb.stable_cruise
+        )
 
     def record_external_proactive(
         self,
         priority: PriorityTier,
         now_mono: float | None = None,
-        track_unanswered: bool | None = None,
+        track_unanswered: bool = False,
     ) -> None:
         """当 VisionScout 等外部模块成功发起主动说话时，同步刷新全局主动时钟与未回应退避观察窗。"""
         mono = now_mono if now_mono is not None else time.monotonic()
         self.refresh_unanswered_backoff(mono)
         self.last_proactive_mono = mono
-        should_track = (priority == "P2") if track_unanswered is None else track_unanswered
-        if should_track and self.awaiting_user_reply_since <= 0.0:
+        if priority == "P2":
+            self.last_chat_mono = mono
+        if priority == "P2" and track_unanswered and self.awaiting_user_reply_since <= 0.0:
             self.awaiting_user_reply_since = mono
 
     def set_quiet_mode(self, minutes: int, now_mono: float | None = None) -> None:
@@ -141,6 +177,8 @@ class AttentionGatekeeper:
             self.quiet_until_mono = 0.0
         else:
             self.quiet_until_mono = mono + minutes * 60.0
+        if self.parking:
+            self.parking.save(True)
 
     @property
     def quiet_remaining_min(self) -> int:
@@ -154,7 +192,7 @@ class AttentionGatekeeper:
             return 9999.0
         base = 8.0 if self.proactivity_level == "lively_bestie" else float(self.cfg.silence_trigger_minutes)
         factor = min(4, 2 ** self.unanswered_p2_streak)
-        return min(60.0, base * factor)
+        return min(60.0, base * factor * (self.companion.pace if self.companion else 1))
 
     # ---------------- 车主口头自定义条件触发器 (event_triggers) ----------------
     def create_custom_trigger(
@@ -249,7 +287,7 @@ class AttentionGatekeeper:
             conn.commit()
             return (cur.rowcount or 0) > 0
 
-    def _check_and_pop_due_custom_trigger(self, now_epoch: float | None = None) -> dict[str, Any] | None:
+    def _find_due_custom_trigger(self, now_epoch: float | None = None) -> dict[str, Any] | None:
         ep_now = now_epoch if now_epoch is not None else time.time()
         cur_hhmm = self.blackboard.local_time_str or time.strftime("%H:%M")
         active = self.list_custom_triggers(self.blackboard.trip_id, include_fired=False)
@@ -281,14 +319,18 @@ class AttentionGatekeeper:
                     matched = True
 
             if matched:
-                with connect_memory_db(self.roadbook.db_path) as conn:
-                    conn.execute(
-                        "UPDATE event_triggers SET status = 'fired', fired_at = datetime('now', 'localtime') WHERE id = ?",
-                        (int(tr["id"]),),
-                    )
-                    conn.commit()
                 return tr
         return None
+
+    def _visit(self, node_id: int) -> None:
+        self.roadbook.mark_milestone_visited(node_id)
+        self._triggered_milestones.add(node_id)
+
+    def _fire_custom(self, trigger_id: int) -> None:
+        with connect_memory_db(self.roadbook.db_path) as conn:
+            conn.execute("UPDATE event_triggers SET status='fired', fired_at=datetime('now','localtime') "
+                         "WHERE id=? AND trip_id=?", (trigger_id, self.blackboard.trip_id))
+            conn.commit()
 
     async def start(self) -> None:
         self._running = True
@@ -324,6 +366,7 @@ class AttentionGatekeeper:
         nearest = self.blackboard.nearest_milestone
 
         # ==================== 1. P0 / P2 地理围栏评估 ====================
+        scenic = None
         if nearest and nearest["id"] not in self._triggered_milestones:
             radius = float(nearest.get("geofence_radius_km") or self.cfg.geofence_radius_km)
             if float(nearest["direct_dist_km"]) <= radius and nearest["category"] in ("pass", "viewpoint", "bridge", "tunnel"):
@@ -333,8 +376,6 @@ class AttentionGatekeeper:
 
                 if is_p0_danger:
                     # P0 安全保命：穿透静默与急弯高负荷！若正在劈弯高负荷，强制 25 字极简领航口令且不分神拍照
-                    self._triggered_milestones.add(nearest["id"])
-                    self.roadbook.mark_milestone_visited(nearest["id"])
                     if self._is_moss_fn():
                         concise_rule = (
                             "驾驶员正处连续急弯高负荷状态，请以 MOSS 第三人称下达25字内极简战术口令：切雪地模式或低挡制动防暗冰，禁止展开！"
@@ -350,6 +391,7 @@ class AttentionGatekeeper:
                     cand = ProactiveCandidate(
                         priority="P0",
                         trigger_type="geofence_p0_safety",
+                        on_heard=lambda: self._visit(nearest["id"]),
                         prompt=(
                             f"【P0高危路况预警】已进入『{nearest['name']}』({nearest['direct_dist_km']}km，海拔{nearest['altitude_m']}m)。"
                             f"驾驶要点：{tips}。{concise_rule}"
@@ -360,18 +402,19 @@ class AttentionGatekeeper:
                     await self._dispatch(cand, mono)
                     return cand
 
-                # 普通观景台属 P2：仅在非静默、低/中负荷且冷却满足时触发
-                if not is_quiet and load == "low" and recent_gap >= 35.0:
-                    self._triggered_milestones.add(nearest["id"])
-                    self.roadbook.mark_milestone_visited(nearest["id"])
+                # 普通观景台属 P2：仅在非静默、低负荷且冷却满足时触发
+                if self.can_emit_proactive("P2", mono) and not self._pending_p1:
                     scenic_tail = (
                         "已自动定格窗外影像，请以 MOSS 第三人称冷峻庄重的文明档案口吻简评两句眼前地貌并确认归档黑匣子，拒绝百科背书！"
                         if self._is_moss_fn()
                         else "已自动定格窗外照片，请像鲜活旅伴一样感叹两句眼前风光，别背百科词条！"
                     )
-                    cand = ProactiveCandidate(
+                    if no_photo:
+                        scenic_tail = "此处禁止拍照，只简短介绍路书看点，不要声称已经拍照。"
+                    scenic = ProactiveCandidate(
                         priority="P2",
                         trigger_type="geofence_p2_scenic",
+                        on_heard=lambda: self._visit(nearest["id"]),
                         prompt=(
                             f"【P2风景共鸣打卡】抵达『{nearest['name']}』附近(海拔{nearest['altitude_m']}m)。"
                             f"看点：{nearest.get('photo_spot_hint') or nearest.get('cultural_story', '')}。{scenic_tail}"
@@ -379,26 +422,46 @@ class AttentionGatekeeper:
                         auto_photo=not no_photo,
                         created_mono=mono,
                     )
-                    await self._dispatch(cand, mono, track_unanswered=True)
-                    return cand
 
         # ==================== 1.5 车主自定义条件触发器 (P1 必达提醒) ====================
-        due_custom = self._check_and_pop_due_custom_trigger(now_epoch=now_epoch)
+        parking_event = self.parking.candidate() if self.parking else None
+        if parking_event and parking_event.priority == "P1":
+            if self.can_emit_proactive("P1", mono, kind=parking_event.trigger_type):
+                await self._dispatch(parking_event, mono)
+                return parking_event
+            return None
+        if self.parking and self.parking.sleeping:
+            return None
+        if self.parking and self.parking.suppress_chat and self._pending_p1 and self._pending_p1.trigger_type == "fatigue_p1_rest":
+            self._pending_p1 = None
+        if self._pending_p1 and mono - self._pending_p1.created_mono > 300:
+            self._pending_p1 = None
+        if self._pending_p1:
+            if not self.can_emit_proactive("P1", mono):
+                return None
+            cand = self._pending_p1
+            self._pending_p1 = None
+            await self._dispatch(cand, mono)
+            return cand
+
+        due_custom = self._find_due_custom_trigger(now_epoch=now_epoch)
         if due_custom is not None:
             loc_nm = nearest["name"] if nearest else self.blackboard.current_section
-            if self.timeline_service is not None:
-                self.timeline_service.record_event(
-                    trip_day=self.blackboard.trip_day,
-                    event_type="proactive_care",
-                    title=f"⏰ 触发提醒：{due_custom['label']}",
-                    summary=due_custom["remind_message"],
-                    location_name=loc_nm,
-                    lat=self.blackboard.lat,
-                    lng=self.blackboard.lng,
-                    altitude_m=self.blackboard.altitude_m,
-                    speed_kmh=self.blackboard.speed_kmh,
-                    now_mono=mono,
-                )
+            def commit_custom_user_trigger():
+                self._fire_custom(due_custom["id"])
+                if self.timeline_service is not None:
+                    self.timeline_service.record_event(
+                        trip_day=self.blackboard.trip_day,
+                        event_type="proactive_care",
+                        title=f"⏰ 触发提醒：{due_custom['label']}",
+                        summary=due_custom["remind_message"],
+                        location_name=loc_nm,
+                        lat=self.blackboard.lat,
+                        lng=self.blackboard.lng,
+                        altitude_m=self.blackboard.altitude_m,
+                        speed_kmh=self.blackboard.speed_kmh,
+                        now_mono=mono,
+                    )
             custom_tail = (
                 f"当前位于{loc_nm}(海拔{int(self.blackboard.altitude_m)}m)，请以 MOSS 第三人称精确、冷静地向驾驶员执行该预设提醒通告！"
                 if self._is_moss_fn()
@@ -407,13 +470,14 @@ class AttentionGatekeeper:
             cand = ProactiveCandidate(
                 priority="P1",
                 trigger_type="custom_user_trigger",
+                on_heard=commit_custom_user_trigger,
                 prompt=(
                     f"【车主预设提醒已触发（{due_custom['label']}）】车主之前设定的提醒内容：『{due_custom['remind_message']}』。{custom_tail}"
                 ),
                 auto_photo=False,
                 created_mono=mono,
             )
-            if load == "high":
+            if load == "high" or is_quiet:
                 self._pending_p1 = cand
                 return None
             await self._dispatch(cand, mono)
@@ -422,19 +486,12 @@ class AttentionGatekeeper:
         if recent_gap < 30.0:
             return None
 
-        # ==================== 2. P1 待播池释放（刚驶出急弯回到平稳路面） ====================
-        if self._pending_p1 is not None and load != "high" and not is_quiet:
-            cand = self._pending_p1
-            self._pending_p1 = None
-            await self._dispatch(cand, mono)
-            return cand
-
-        # ==================== 3. P1 海拔跨越与快速爬升关怀 ====================
         alt = float(self.blackboard.altitude_m)
         for threshold in (3500, 4000, 4500, 5000):
             if alt >= threshold and threshold not in self._crossed_altitudes:
-                self._crossed_altitudes.add(threshold)
-                if alt < threshold + 480:
+                if alt >= threshold + 480:
+                    self._crossed_altitudes.add(threshold)
+                else:
                     alt_tail = (
                         "请以 MOSS 第三人称结合驾驶员生理基线档案，冷静提醒调整呼吸深度、监测血氧与高原困倦征兆（50字内）。"
                         if self._is_moss_fn()
@@ -443,6 +500,7 @@ class AttentionGatekeeper:
                     cand = ProactiveCandidate(
                         priority="P1",
                         trigger_type="altitude_p1_care",
+                        on_heard=lambda: self._crossed_altitudes.add(threshold),
                         prompt=(
                             f"【P1高海拔关怀】实时海拔已跨过{threshold}米（当前{int(alt)}m，近30分钟爬升+{int(self.blackboard.climb_30m_m)}m）。{alt_tail}"
                         ),
@@ -480,21 +538,22 @@ class AttentionGatekeeper:
             if r_stat.get("is_alert"):
                 anchor_key = f"{self.blackboard.trip_id}:{r_stat.get('anchor_driven_km', 0)}:{int(float(r_stat.get('configured_range_km', 0)))}"
                 if anchor_key not in self._alerted_range_anchors:
-                    self._alerted_range_anchors.add(anchor_key)
                     warn_msg = str(r_stat.get("low_range_warning") or "剩余续航偏低，请及时补能。")
-                    if self.timeline_service is not None:
-                        self.timeline_service.record_event(
-                            trip_day=self.blackboard.trip_day,
-                            event_type="proactive_care",
-                            title=f"⛽ P1 续航补能预警（剩 {int(r_stat.get('live_remaining_range_km', 0))}km）",
-                            summary=warn_msg,
-                            location_name=nearest["name"] if nearest else self.blackboard.current_section,
-                            lat=self.blackboard.lat,
-                            lng=self.blackboard.lng,
-                            altitude_m=self.blackboard.altitude_m,
-                            speed_kmh=self.blackboard.speed_kmh,
-                            now_mono=mono,
-                        )
+                    def commit_fuel_range_p1_alert():
+                        self._alerted_range_anchors.add(anchor_key)
+                        if self.timeline_service is not None:
+                            self.timeline_service.record_event(
+                                trip_day=self.blackboard.trip_day,
+                                event_type="proactive_care",
+                                title=f"⛽ P1 续航补能预警（剩 {int(r_stat.get('live_remaining_range_km', 0))}km）",
+                                summary=warn_msg,
+                                location_name=nearest["name"] if nearest else self.blackboard.current_section,
+                                lat=self.blackboard.lat,
+                                lng=self.blackboard.lng,
+                                altitude_m=self.blackboard.altitude_m,
+                                speed_kmh=self.blackboard.speed_kmh,
+                                now_mono=mono,
+                            )
                     fuel_tail = (
                         "请以 MOSS 第三人称立即下达补能风险预警：指令在前方最近补给节点补充能源，严禁在低冗余状态下驶入长距离无人区！"
                         if self._is_moss_fn()
@@ -503,11 +562,12 @@ class AttentionGatekeeper:
                     cand = ProactiveCandidate(
                         priority="P1",
                         trigger_type="fuel_range_p1_alert",
+                        on_heard=commit_fuel_range_p1_alert,
                         prompt=f"【P1防抛锚续航预警】{warn_msg} {fuel_tail}",
                         auto_photo=False,
                         created_mono=mono,
                     )
-                    if load == "high":
+                    if load == "high" or is_quiet:
                         self._pending_p1 = cand
                         return None
                     await self._dispatch(cand, mono)
@@ -530,7 +590,6 @@ class AttentionGatekeeper:
             key_target = (dl_win.get("next_high_pass") or dl_win.get("next_town") or {}).get("name", "ahead")
             np_key = f"{self.blackboard.trip_id}:D{self.blackboard.trip_day}:{dl_win.get('status')}:{key_target}"
             if np_key not in self._alerted_night_pass_keys:
-                self._alerted_night_pass_keys.add(np_key)
                 is_pass_danger = dl_win.get("status") == "danger_night_pass"
                 ev_title = (
                     f"🚨 禁夜翻垭口预警：{key_target}"
@@ -538,19 +597,21 @@ class AttentionGatekeeper:
                     else f"🌇 天黑前赶镇提醒：{key_target}"
                 )
                 advice_txt = str(dl_win.get("advice") or "")
-                if self.timeline_service is not None:
-                    self.timeline_service.record_event(
-                        trip_day=self.blackboard.trip_day,
-                        event_type="proactive_care",
-                        title=ev_title,
-                        summary=advice_txt,
-                        location_name=nearest["name"] if nearest else self.blackboard.current_section,
-                        lat=self.blackboard.lat,
-                        lng=self.blackboard.lng,
-                        altitude_m=self.blackboard.altitude_m,
-                        speed_kmh=self.blackboard.speed_kmh,
-                        now_mono=mono,
-                    )
+                def commit_winter_night_pass_p1_guard():
+                    self._alerted_night_pass_keys.add(np_key)
+                    if self.timeline_service is not None:
+                        self.timeline_service.record_event(
+                            trip_day=self.blackboard.trip_day,
+                            event_type="proactive_care",
+                            title=ev_title,
+                            summary=advice_txt,
+                            location_name=nearest["name"] if nearest else self.blackboard.current_section,
+                            lat=self.blackboard.lat,
+                            lng=self.blackboard.lng,
+                            altitude_m=self.blackboard.altitude_m,
+                            speed_kmh=self.blackboard.speed_kmh,
+                            now_mono=mono,
+                        )
                 night_tail = (
                     "请以 MOSS 第三人称精确通报当地真实日落时刻、前方垭口/城镇预计到达时刻及最优宿营方案，基于安全概率严令禁止单车夜间硬闯暗冰山路！"
                     if self._is_moss_fn()
@@ -559,11 +620,12 @@ class AttentionGatekeeper:
                 cand = ProactiveCandidate(
                     priority="P1",
                     trigger_type="winter_night_pass_p1_guard",
+                    on_heard=commit_winter_night_pass_p1_guard,
                     prompt=f"【P1冬季单人天光与禁夜翻护航】{advice_txt} {night_tail}",
                     auto_photo=False,
                     created_mono=mono,
                 )
-                if load == "high":
+                if load == "high" or is_quiet:
                     self._pending_p1 = cand
                     return None
                 await self._dispatch(cand, mono)
@@ -571,9 +633,11 @@ class AttentionGatekeeper:
 
         # ==================== 4. P1 连续驾驶疲劳劝休 ====================
         driving_min = float(self.blackboard.continuous_driving_min)
+        if driving_min < self._last_driving_min:
+            self.last_fatigue_alert_min = 0
+        self._last_driving_min = driving_min
         fatigue_limit = 45.0 if self.blackboard.is_night_driving else float(self.cfg.fatigue_driving_minutes)
-        if (driving_min - self.last_fatigue_alert_min) >= fatigue_limit:
-            self.last_fatigue_alert_min = driving_min
+        if (not self.parking or not self.parking.suppress_chat) and (driving_min - self.last_fatigue_alert_min) >= fatigue_limit:
             ahead_spot = self.blackboard.ahead_milestones[0]["name"] if self.blackboard.ahead_milestones else "前方安全观景台"
             fatigue_prompt = (
                 f"【P1疲劳护航】碳基驾驶员已连续操控{int(driving_min)}分钟，神经反应延迟风险上升。"
@@ -585,25 +649,58 @@ class AttentionGatekeeper:
             cand = ProactiveCandidate(
                 priority="P1",
                 trigger_type="fatigue_p1_rest",
+                on_heard=lambda: setattr(self, "last_fatigue_alert_min", driving_min),
                 prompt=fatigue_prompt,
                 auto_photo=False,
                 created_mono=mono,
             )
-            if load == "high":
+            if load == "high" or is_quiet:
                 self._pending_p1 = cand
                 return None
-            if not is_quiet or driving_min >= fatigue_limit * 1.5:
-                await self._dispatch(cand, mono)
-                return cand
+            await self._dispatch(cand, mono)
+            return cand
 
         # ==================== 4.5 通用环境节律触发器 (早安发车 / 天气突变 / 饭点补给 / 日落光线) ====================
         day_key = (self.blackboard.trip_id, int(self.blackboard.trip_day))
         loc_nm = nearest["name"] if nearest else self.blackboard.current_section
 
+        wx = self.blackboard.prefetched_brief or ""
+        if wx and any(w in wx for w in ("雪", "暴雪", "冰雹", "大雾", "暴雨", "大雨", "8级", "9级")):
+            wx_sig = f"{self.blackboard.trip_id}:{wx[:32]}"
+            if wx_sig not in self._alerted_weather_keys:
+                wx_tail = (
+                    "请以 MOSS 第三人称发布简明气象风险通告，指令驾驶员提前做好控速、灯光与防滑准备！"
+                    if self._is_moss_fn()
+                    else "请简明提醒车主提前做好控速、灯光或防滑准备！"
+                )
+                cand = ProactiveCandidate(
+                    priority="P1",
+                    trigger_type="ahead_weather_alert",
+                    on_heard=lambda: self._alerted_weather_keys.add(wx_sig),
+                    prompt=f"【P1前方天气预警】慢脑预取到前方气象变化：『{wx}』。{wx_tail}",
+                    auto_photo=False,
+                    created_mono=mono,
+                )
+                if load == "high" or is_quiet:
+                    self._pending_p1 = cand
+                    return None
+                await self._dispatch(cand, mono)
+                return cand
+
+        # ==================== 5. P2 饭点补给 / 日落黄金光线 / 沉默破冰 ====================
+        if parking_event and self.can_emit_proactive("P2", mono):
+            await self._dispatch(parking_event, mono)
+            return parking_event
+        if self.parking and self.parking.suppress_chat:
+            return None
+        if scenic:
+            await self._dispatch(scenic, mono)
+            return scenic
+
         # (a) 每日首次起步发车早安简报 (车速 >= 12km/h)
         if self.blackboard.speed_kmh >= 12.0 and day_key not in self._departed_days:
-            self._departed_days.add(day_key)
-            if self.timeline_service is not None:
+            if self.timeline_service is not None and day_key not in self._departure_logged:
+                self._departure_logged.add(day_key)
                 dep_summary = (
                     f"从 {loc_nm} 启程，自由巡航随心驾驶（无固定目的地）"
                     if self.blackboard.is_cruise_mode
@@ -621,7 +718,7 @@ class AttentionGatekeeper:
                     speed_kmh=self.blackboard.speed_kmh,
                     now_mono=mono,
                 )
-            if not is_quiet and load != "high" and self.proactivity_level != "quiet_guard":
+            if self.can_emit_proactive("P2", mono) and driving_min <= 5 and mono - eff_user < 300:
                 is_cruise = self.blackboard.is_cruise_mode
                 dep_tail = (
                     "请以 MOSS 第三人称输出2句简练庄重的起航通告，汇报当前坐标、自由巡航状态与实时路况！"
@@ -644,6 +741,7 @@ class AttentionGatekeeper:
                 cand = ProactiveCandidate(
                     priority="P2",
                     trigger_type="morning_departure_brief",
+                    on_heard=lambda: self._departed_days.add(day_key),
                     prompt=(
                         f"【Day{self.blackboard.trip_day}发车领航简报】车辆刚刚起步出发！当前在{loc_nm}，{dep_route_text}。"
                         f"前方路况预囤：{self.blackboard.prefetched_brief or '通畅'}。{dep_tail}"
@@ -651,35 +749,16 @@ class AttentionGatekeeper:
                     auto_photo=False,
                     created_mono=mono,
                 )
-                await self._dispatch(cand, mono, track_unanswered=True)
-                return cand
-
-        # (b) 前方恶劣天气突变预警 (P1)
-        wx = self.blackboard.prefetched_brief or ""
-        if wx and any(w in wx for w in ("雪", "暴雪", "冰雹", "大雾", "暴雨", "大雨", "8级", "9级")):
-            wx_sig = f"{self.blackboard.trip_id}:{wx[:32]}"
-            if wx_sig not in self._alerted_weather_keys:
-                self._alerted_weather_keys.add(wx_sig)
-                wx_tail = (
-                    "请以 MOSS 第三人称发布简明气象风险通告，指令驾驶员提前做好控速、灯光与防滑准备！"
-                    if self._is_moss_fn()
-                    else "请简明提醒车主提前做好控速、灯光或防滑准备！"
-                )
-                cand = ProactiveCandidate(
-                    priority="P1",
-                    trigger_type="ahead_weather_alert",
-                    prompt=f"【P1前方天气预警】慢脑预取到前方气象变化：『{wx}』。{wx_tail}",
-                    auto_photo=False,
-                    created_mono=mono,
-                )
-                if load == "high" or is_quiet:
-                    self._pending_p1 = cand
-                    return None
                 await self._dispatch(cand, mono)
                 return cand
 
-        # ==================== 5. P2 饭点补给 / 日落黄金光线 / 沉默破冰 ====================
-        if is_quiet or load != "low" or self.proactivity_level == "quiet_guard":
+        if self.companion and self.companion.radio and self.can_emit_proactive("P2", mono, kind="road_radio"):
+            radio = self.companion.broadcast(self.blackboard, mono)
+            if radio:
+                await self._dispatch(radio, mono)
+                return radio
+
+        if not self.can_emit_proactive("P2", mono):
             return None
 
         hhmm = self.blackboard.local_time_str or time.strftime("%H:%M")
@@ -699,7 +778,6 @@ class AttentionGatekeeper:
                 None,
             )
             if town_node:
-                self._meal_prompted_slots.add(meal_slot)
                 meal_cn = "午饭" if "lunch" in meal_slot else "晚饭"
                 meal_prompt = (
                     f"【能量补给窗口】当前时刻{hhmm}，前方{town_node['direct_dist_km']}km抵达补给节点『{town_node['name']}』。"
@@ -711,11 +789,12 @@ class AttentionGatekeeper:
                 cand = ProactiveCandidate(
                     priority="P2",
                     trigger_type="mealtime_town_prompt",
+                    on_heard=lambda: self._meal_prompted_slots.add(meal_slot),
                     prompt=meal_prompt,
                     auto_photo=False,
                     created_mono=mono,
                 )
-                await self._dispatch(cand, mono, track_unanswered=True)
+                await self._dispatch(cand, mono)
                 return cand
 
         sunset_key = f"{self.blackboard.trip_id}:D{self.blackboard.trip_day}"
@@ -726,7 +805,6 @@ class AttentionGatekeeper:
             else ("17:15" <= hhmm <= "18:05")
         )
         if in_true_golden_hour and sunset_key not in self._sunset_prompted_days and self.blackboard.speed_kmh > 10.0:
-            self._sunset_prompted_days.add(sunset_key)
             true_sunset = dl_solar.get("sunset_hhmm") or "傍晚"
             true_dusk = dl_solar.get("civil_dusk_hhmm") or "入夜"
             sunset_tail = (
@@ -737,6 +815,7 @@ class AttentionGatekeeper:
             cand = ProactiveCandidate(
                 priority="P2",
                 trigger_type="sunset_golden_hour",
+                on_heard=lambda: self._sunset_prompted_days.add(sunset_key),
                 prompt=(
                     f"【当地真实日落黄金光线提醒】现在{hhmm}已进入当地日落前黄金光线窗口（当地今日{true_sunset}日落、{true_dusk}彻底天黑结冰，当前在{loc_nm}，海拔{int(self.blackboard.altitude_m)}m）。"
                     f"{sunset_tail}"
@@ -744,10 +823,21 @@ class AttentionGatekeeper:
                 auto_photo=False,
                 created_mono=mono,
             )
-            await self._dispatch(cand, mono, track_unanswered=True)
+            await self._dispatch(cand, mono)
             return cand
 
-        effective_silence_min = (mono - max(eff_user, eff_proactive)) / 60.0
+        effective_silence_min = (mono - max(eff_user, self.last_topic_mono)) / 60.0
+        if self.companion and mono >= self.companion.game_until:
+            self.companion.game = None
+        if self.companion and (self.companion.radio or self.companion.game):
+            return None
+        if (self.companion and self.blackboard.speed_kmh > 15 and mono >= self._next_story_check
+                and 4 <= effective_silence_min < self.current_p2_cooldown_minutes):
+            self._next_story_check = mono + 60
+            story = self.companion.offer(self.blackboard, mono)
+            if story:
+                await self._dispatch(story, mono)
+                return story
         if self.blackboard.speed_kmh > 15.0 and effective_silence_min >= self.current_p2_cooldown_minutes:
             recall = self.recall_engine.recall_for_turn(
                 user_text="",
@@ -771,13 +861,13 @@ class AttentionGatekeeper:
             else:
                 hook_hint = (
                     f"可以顺嘴轻轻呼应一下咱们的共同梗（{jokes[0]['content']}）或前两天的经历，"
-                    if jokes or recall.get("past_chronicles_count", 0) > 0
+                    if jokes
                     else ""
                 )
                 tail_rule = (
                     "车主刚才专注开车没接话，这次请只用1~2句松弛温暖的陪伴感叹（45字内）聊聊当前海拔或前方不远的歇脚点，绝对不要抛问句强行索要回答！"
                     if self.unanswered_p2_streak >= 1
-                    else "抛一个跟眼前川藏路段有关的鲜活小观察或毫无压力的轻松二选一（60字内），帮单人开长途的他解闷提神！"
+                    else "抛一个跟当前真实路段有关的轻松二选一问题（60字内），帮单人开长途的他解闷提神！"
                 )
             cand = ProactiveCandidate(
                 priority="P2",
@@ -789,16 +879,38 @@ class AttentionGatekeeper:
                 auto_photo=False,
                 created_mono=mono,
             )
-            await self._dispatch(cand, mono, track_unanswered=True)
+            await self._dispatch(cand, mono)
             return cand
 
         return None
 
-    async def _dispatch(self, cand: ProactiveCandidate, now_mono: float, track_unanswered: bool = False) -> None:
-        self.last_proactive_mono = now_mono
-        if track_unanswered:
-            self.awaiting_user_reply_since = now_mono
-        await self.on_dispatch(cand.trigger_type, cand.priority, cand.prompt, cand.auto_photo)
+    async def _dispatch(self, cand: ProactiveCandidate, now_mono: float) -> None:
+        if not self.can_emit_proactive(cand.priority, now_mono, kind=cand.trigger_type):
+            if cand.priority == "P1":
+                self._pending_p1 = cand
+            return
+        asks = cand.trigger_type == "mealtime_town_prompt" or (
+            cand.trigger_type == "silence_p2_icebreak" and not self.unanswered_p2_streak and not self._is_moss_fn()
+        )
+        result = await self.on_dispatch(cand.trigger_type, cand.priority, cand.prompt, cand.auto_photo)
+        if cand.trigger_type == "custom_user_trigger":
+            self._pending_p1 = cand
+        if isinstance(result, Playback):
+            result.asks = asks
+
+        def commit():
+            heard = time.monotonic() if isinstance(result, Playback) else now_mono
+            self.record_external_proactive(cand.priority, heard, asks and not isinstance(result, Playback))
+            if cand.trigger_type in ("silence_p2_icebreak", "road_radio"):
+                self.last_topic_mono = heard
+            if self._pending_p1 is cand:
+                self._pending_p1 = None
+            if cand.on_heard:
+                cand.on_heard()
+            if self.parking:
+                self.parking.save(True)
+
+        when_heard(result, commit)
 
     async def trigger_demo_event(self, kind: str) -> None:
         """供桌面仿真台一键体验 P0 险段预警 / P1 疲劳关怀 / P2 共同记忆接梗破冰。"""
@@ -887,5 +999,4 @@ class AttentionGatekeeper:
                     created_mono=mono,
                 ),
                 mono,
-                track_unanswered=True,
             )

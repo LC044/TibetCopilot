@@ -9,6 +9,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import type { MouthVowels } from '../composables/useCopilotWs'
 
 const props = defineProps<{
+  parkingPose?: string
   emotion: 'happy' | 'excited' | 'care' | 'warn' | 'thinking' | 'calm'
   status: 'idle' | 'listening' | 'thinking' | 'speaking'
   mouthOpen: number
@@ -26,7 +27,7 @@ let raf = 0
 onMounted(() => {
   const t0 = performance.now()
   const loop = (now: number) => {
-    phase.value = (now - t0) / 1000
+    if (props.parkingPose !== "rest" || props.status === "speaking" || now - t0 - phase.value * 1000 >= 100) phase.value = (now - t0) / 1000
     raf = requestAnimationFrame(loop)
   }
   raf = requestAnimationFrame(loop)
@@ -46,6 +47,9 @@ const energy = computed(() => {
   if (props.status === 'thinking') {
     return 0.25 + Math.sin(phase.value * 5.2) * 0.15
   }
+  if (props.parkingPose === 'rest') return 0.025
+  if (props.parkingPose === 'welcome') return 0.45 + Math.sin(phase.value * 5) * 0.22
+  if (props.parkingPose === 'wait') return 0.16 + Math.sin(phase.value) * 0.1
   return 0.08 + Math.sin(phase.value * 1.8) * 0.05
 })
 

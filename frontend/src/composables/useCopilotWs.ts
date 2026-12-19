@@ -317,6 +317,7 @@ export function useCopilotWs() {
     last_woken_keyword: '',
   })
 
+  const parking = reactive({ phase: "driving", label: "", pose: "", duration: 0, alarm_left: 0, reason: "", degraded: false })
   const blackboard = reactive({
     trip_id: '202701_xian_lhasa_g318',
     trip_day: 1,
@@ -1162,7 +1163,7 @@ export function useCopilotWs() {
           const waitMs = Math.min(12000, Math.max(450, Math.round(audioBuffer.duration * 1000)))
           await new Promise<void>((r) => window.setTimeout(r, waitMs))
           if (session !== queueSessionId) return
-          finishedNormally = !isTurnAborted(item.turnId)
+          // 字幕计时不代表音频已播放，不能发送 sentence_ack。
         } else {
           await new Promise<void>((resolve) => {
             if (!audioCtx || !analyser || session !== queueSessionId) return resolve()
@@ -1274,6 +1275,7 @@ export function useCopilotWs() {
         Object.assign(telemetry, msg.telemetry || {})
         Object.assign(routeContext, msg.route_context || {})
         Object.assign(blackboard, msg.blackboard || {})
+        if (msg.parking) Object.assign(parking, msg.parking)
         Object.assign(capabilities, msg.capabilities || {})
         if (msg.trip_profile) Object.assign(tripProfile, msg.trip_profile)
         if (msg.archive_stats) Object.assign(archiveStats, msg.archive_stats)
@@ -1581,6 +1583,7 @@ export function useCopilotWs() {
     voiceprint,
     wakeword,
     blackboard,
+    parking,
     capabilities,
     climb30m,
     routeContext,

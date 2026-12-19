@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+from .playback import Playback, when_heard
+
 import asyncio
 import base64
 import io
@@ -19,7 +21,6 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -360,7 +361,7 @@ class ManeuverAndVisionScout:
         llm_router: LLMRouterManager,
         timeline_service: TimelineService,
         resolve_local_model: Callable[[], Awaitable[str]],
-        on_proactive_speak: Callable[[str, PriorityTier, str, bool], Awaitable[None]],
+        on_proactive_speak: Callable[[str, PriorityTier, str, bool], Awaitable[Playback | bool | None]],
         is_busy_fn: Callable[[], bool] | None = None,
         gatekeeper: AttentionGatekeeper | None = None,
         on_visual_snapshot: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
@@ -693,7 +694,6 @@ class ManeuverAndVisionScout:
         """
         if (mono - self._last_micro_poll_mono) < 2.0 or speed < 10.0:
             return None
-        dt_poll = max(1.0, min(6.0, mono - self._last_micro_poll_mono)) if self._last_micro_poll_mono > 0 else 2.0
         self._last_micro_poll_mono = mono
 
         img, is_live = await self.camera_rig.grab_raw_frame(
@@ -840,6 +840,8 @@ class ManeuverAndVisionScout:
 
         # 1. 🛑 急刹骤降关怀 (3秒降速 >= 20km/h，即使在安静领航档也保留安全关切)
         min_3s, max_3s, cnt_3s = self._speed_range_within(3.5, mono)
+        if self.blackboard.cognitive_load == "high" or self._in_hairpin_session:
+            return None
         if cnt_3s >= 2 and max_3s >= 34.0 and (max_3s - speed) >= 20.0 and (mono - self._last_maneuver_mono) >= 40.0:
             async with self._analyzing_lock:
                 self._last_maneuver_mono = mono
@@ -890,7 +892,7 @@ class ManeuverAndVisionScout:
                     "请以 MOSS 第三人称用1句冷峻通告播报动力输出跃升，并提醒维持安全速度包线（45字内）！"
                     if self._is_moss_fn()
                     else f"【驾驶机动互动·畅快提速】在{nearest_name}开阔直道，车主一脚油门把车速从{int(min_8s)}干脆地拉到了{int(speed)}km/h！"
-                    "请用一句元气带感的旅伴语气回应这脚畅快提速，顺带提醒别超速就行！"
+                    "只需一句平静提醒保持安全车距和合适车速，不鼓励提速或竞速。"
                 )
                 await self._on_proactive_speak(
                     "maneuver_accel_surge",
@@ -1194,9 +1196,8 @@ class ManeuverAndVisionScout:
                 )
                 dup_tunnel = self.topic_memory.check_duplicate("tunnel_exit_open", "出隧道", "光线豁然开朗", mono)
                 if dup_tunnel is None:
-                    self._last_scenic_scout_mono = max(0.0, mono - max(0.0, cur_scenic_cd - 38.0))
                     self._last_scenic_probe_mono = mono
-                    self.topic_memory.record_spoken("tunnel_exit_open", "出隧道", "光线豁然开朗", mono)
+
                     tunnel_prompt = (
                         f"【550W 光学环境跃迁】车辆已驶出长隧道，{nearest_name}外部天光与道路净空已恢复。"
                         "请以 MOSS 第三人称用1句平直简练的机载通告（32字内）播报光学视野恢复，不要抛追问！"
@@ -1204,12 +1205,17 @@ class ManeuverAndVisionScout:
                         else f"【出长隧道光线豁然开朗】刚穿出幽暗长隧道，重见{nearest_name}外面的明亮天光与开阔山路，"
                         "请用1句平实松弛的副驾口语（32字以内，禁用“哇/哇塞”开头）感叹眼前豁然开朗，不要抛追问！"
                     )
-                    await self._on_proactive_speak(
+                    receipt = await self._on_proactive_speak(
                         "scout_tunnel_exit",
                         "P2",
                         tunnel_prompt,
                         False,
                     )
+
+                    def heard_exit():
+                        self._last_scenic_scout_mono = max(0.0, mono - max(0.0, cur_scenic_cd - 38.0))
+                        self.topic_memory.record_spoken("tunnel_exit_open", "出隧道", "光线豁然开朗", mono)
+                    when_heard(receipt, heard_exit)
                     return {"event": "tunnel_exit_bright", "scout": res}
             return {
                 "event": "periodic_skipped_low_score",
@@ -1237,9 +1243,7 @@ class ManeuverAndVisionScout:
                     "scout": res,
                 }
 
-        self._last_scenic_scout_mono = mono
         self._last_scenic_probe_mono = mono
-        self.topic_memory.record_spoken(category, topic_key, visual_detail, mono)
 
         full_thumb_url = encode_image_data_url(img, crop_hood=False)
         snap_name = f"SCOUT_{time.strftime('%Y%m%d_%H%M%S')}_{int(self.blackboard.altitude_m)}m.jpg"
@@ -1295,7 +1299,13 @@ class ManeuverAndVisionScout:
             nearest_name=nearest_name,
             post_tunnel_exit=post_tunnel_exit,
         )
-        await self._on_proactive_speak(trig_type, prio, prompt, False)
+        receipt = await self._on_proactive_speak(trig_type, prio, prompt, False)
+
+        def heard_scene():
+            self._last_scenic_scout_mono = mono
+            self.topic_memory.record_spoken(category, topic_key, visual_detail, mono)
+
+        when_heard(receipt, heard_scene)
         return {
             "event": "periodic_scenic_discovery",
             "priority": prio,

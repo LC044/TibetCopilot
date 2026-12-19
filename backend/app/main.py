@@ -13,6 +13,7 @@ import asyncio
 import base64
 import json
 import mimetypes
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,9 @@ from .brain import (
     classify_turn_intent,
     resolve_identity,
 )
+from .brain.companion import TripCompanion
+from .brain.playback import Playback
+from .brain.parking import ParkingStateManager
 from .brain.cockpit_tools import AVATAR_CATALOG, PERSONALITY_CATALOG
 from .config import ROOT_DIR, settings
 from .mcp_g318 import create_g318_mcp_server
@@ -315,6 +319,11 @@ class CopilotOrchestrator:
             is_moss_fn=self.is_moss_active,
         )
         self.gatekeeper.proactivity_level = self._cached_trip_profile["proactivity_level"]
+        self._playback: Playback | None = None
+        self._dispatching = False
+        self.companion = TripCompanion(settings.db_path, self.active_trip_id)
+        self.gatekeeper.companion = self.companion
+        self.parking = ParkingStateManager(settings, self.companion, self.timeline, self.gatekeeper)
         self.llm_router = LLMRouterManager(settings)
         self.fast_brain = FastBrain(
             cfg=settings,
@@ -342,7 +351,7 @@ class CopilotOrchestrator:
             timeline_service=self.timeline,
             resolve_local_model=self.fast_brain.ensure_local_ollama,
             on_proactive_speak=self._handle_proactive_dispatch,
-            is_busy_fn=lambda: self.copilot_status != "idle",
+            is_busy_fn=lambda: self.copilot_status != "idle" or self._playback is not None,
             gatekeeper=self.gatekeeper,
             on_visual_snapshot=self._handle_scout_snapshot,
             is_moss_fn=self.is_moss_active,
@@ -547,6 +556,7 @@ class CopilotOrchestrator:
         if not self._started:
             return
         self._started = False
+        self.parking.save(True)
         if self._telemetry_task:
             self._telemetry_task.cancel()
         if self._speak_task:
@@ -601,9 +611,24 @@ class CopilotOrchestrator:
         self._sync_gps_active_route(activate=False)
         return prof
 
+    def reset_companion(self):
+        if self._speak_task and not self._speak_task.done():
+            self._speak_task.cancel()
+        self._playback = None
+        self.working_memory.interrupt_active_turn()
+        self.gatekeeper.reset_session()
+        self.vision_scout.reset_session_state()
+        self.gps.mock_parked = False
+        self.blackboard._load_estimator.reset()
+        self.companion = TripCompanion(settings.db_path, self.active_trip_id)
+        self.gatekeeper.companion = self.companion
+        self.parking = ParkingStateManager(settings, self.companion, self.timeline, self.gatekeeper)
+
     def switch_active_trip_context(self, new_trip_id: str) -> dict[str, Any]:
+        self.parking.save(True)
         clean_tid = self.trip_manager.set_active_trip_id(new_trip_id)
         self.active_trip_id = clean_tid
+        self.reset_companion()
         self.roadbook.active_trip_id = clean_tid
         self.blackboard.trip_id = clean_tid
         self.working_memory.trip_id = clean_tid
@@ -642,6 +667,7 @@ class CopilotOrchestrator:
         return res
 
     def _sync_blackboard(self) -> dict[str, Any]:
+        self.gps.state.continuous_driving_min = round(self.parking.state.drive / 60, 1)
         tel = self.gps.state.to_dict()
         route_ctx = self.roadbook.get_route_context(tel["lat"], tel["lng"], tel["altitude_m"])
         climb_30m = self.roadbook.get_altitude_climb_30m(
@@ -697,13 +723,15 @@ class CopilotOrchestrator:
             next_supply_name=sup_name,
         )
 
-    def build_hud_state(self) -> dict[str, Any]:
-        route_ctx = self._sync_blackboard()
+    def build_hud_state(self, route_ctx=None) -> dict[str, Any]:
+        if route_ctx is None:
+            route_ctx = self._sync_blackboard()
         tel = self.gps.state.to_dict()
         prof = self._cached_trip_profile
         range_status = self.get_live_ledger_summary()["range_status"]
         return {
             "type": "telemetry_tick",
+            "parking": self.parking.hud(),
             "copilot_status": self.copilot_status,
             "network_tier": self.fast_brain.network_tier,
             "rtt_ms": self.fast_brain.last_rtt_ms,
@@ -799,15 +827,29 @@ class CopilotOrchestrator:
                 await self.maybe_auto_rollover_calendar_day()
 
             prof = self._cached_trip_profile
+            ctx = self._sync_blackboard()
+            parking = self.parking
+            try:
+                parking.degraded = False
+                parking.tick(self.blackboard, self.gps.state.gps_source, self.gps.fix_fresh,
+                             multiplier=self.gps.driving_clock_scale)
+            except Exception:
+                parking.degraded = True
+                parking.fresh = False
+            self.gps.state.continuous_driving_min = self.blackboard.continuous_driving_min = round(parking.state.drive / 60, 1)
             tel_dict = self.gps.state.to_dict()
+            if self._playback and not self._playback_allowed():
+                await self.interrupt_speaking()
+                self.copilot_status = "idle"
 
             # 1. 高密自适应 GPS 轨迹归档 (弯道1s / 巡航2.5s / 停车3min自动休眠)
-            self.archiver.maybe_log_dense_gps(
-                trip_id=self.active_trip_id,
-                telemetry=tel_dict,
-                network_tier=self.fast_brain.network_tier,
-                dense_interval_sec=float(prof["gps_dense_interval_sec"]),
-            )
+            if parking.fresh:
+                self.archiver.maybe_log_dense_gps(
+                    trip_id=self.active_trip_id,
+                    telemetry=tel_dict,
+                    network_tier=self.fast_brain.network_tier,
+                    dense_interval_sec=float(prof["gps_dense_interval_sec"]),
+                )
 
             # 2. 后台静默延时拍照归档 (0 大模型 Token 消耗)
             nearest_place = (
@@ -815,30 +857,40 @@ class CopilotOrchestrator:
                 if self.blackboard.nearest_milestone
                 else self.blackboard.current_section
             )
-            await self.archiver.maybe_capture_timelapse(
-                trip_id=self.active_trip_id,
-                trip_day=self.blackboard.trip_day,
-                camera_rig=self.camera_rig,
-                telemetry=tel_dict,
-                nearest_place=nearest_place,
-                archive_dir_override=str(prof["archive_dir"]),
-                interval_sec=int(prof["timelapse_interval_sec"]),
-                skip_dark_frames=bool(prof.get("timelapse_skip_dark", True)),
-                no_photo_zone=bool(self.blackboard.no_photo_zone),
-                min_free_gb=float(prof.get("timelapse_min_free_gb", 2.0)),
-                camera_mode=str(prof.get("timelapse_camera_mode", "front")),
-            )
+            v = parking.state.visit
+            interval = parking.photo_interval(int(prof["timelapse_interval_sec"]), self.blackboard.no_photo_zone)
+            try:
+                frame = await self.archiver.maybe_capture_timelapse(
+                    trip_id=self.active_trip_id,
+                    trip_day=self.blackboard.trip_day,
+                    camera_rig=self.camera_rig,
+                    telemetry=tel_dict,
+                    nearest_place=nearest_place,
+                    archive_dir_override=str(prof["archive_dir"]),
+                    interval_sec=interval,
+                    parking_key=f"{parking.trip}/{v.start}" if v and not v.sunset else "",
+                    skip_dark_frames=bool(prof.get("timelapse_skip_dark", True)),
+                    no_photo_zone=bool(self.blackboard.no_photo_zone),
+                    min_free_gb=float(prof.get("timelapse_min_free_gb", 2.0)),
+                    camera_mode=str(prof.get("timelapse_camera_mode", "front")),
+                )
 
+                if self.parking is not parking:
+                    continue
+                if v and parking.state.visit is v:
+                    parking.photo(frame)
+            except Exception:
+                parking.degraded = True
+            state_msg = self.build_hud_state(ctx)
             # 3. 车速动力学 + 任务 5 后台视觉观察哨联动检测
             asyncio.create_task(
                 self.vision_scout.on_telemetry_tick(
                     telemetry=tel_dict,
-                    enable_vision_scout=bool(prof["enable_vision_scout"]),
+                    enable_vision_scout=bool(prof["enable_vision_scout"]) and parking.fresh and not v,
                     proactivity_level=str(prof["proactivity_level"]),
                 )
             )
 
-            state_msg = self.build_hud_state()
             await self.broadcast(state_msg)
             await asyncio.sleep(1.0)
 
@@ -869,6 +921,7 @@ class CopilotOrchestrator:
         if self._speak_task and not self._speak_task.done():
             self._speak_task.cancel()
         self.asr_vad.clear_tts_playing_window()
+        self._playback = None
         trunc_info = self.working_memory.interrupt_active_turn()
         self.copilot_status = "listening"
         await self.broadcast({"type": "interrupt"})
@@ -975,27 +1028,72 @@ class CopilotOrchestrator:
         await self.broadcast(snapshot_payload)
         await self.broadcast({"type": "memory_sync", "overview": self.build_memory_overview()})
 
-    async def _handle_proactive_dispatch(
-        self,
-        trigger_type: str,
-        priority: PriorityTier,
-        prompt: str,
-        auto_photo: bool,
-    ) -> None:
-        if self.copilot_status in ("thinking", "speaking") and priority != "P0":
-            return
-        self.gatekeeper.record_external_proactive(priority)
-        await self.broadcast({"type": "proactive_notice", "trigger_type": trigger_type, "priority": priority})
-        await self.submit_dialogue(
-            prompt,
-            force_photo=auto_photo,
-            is_proactive=True,
-            proactive_kind=trigger_type,
+    def _playback_allowed(self) -> bool:
+        p = self._playback
+        if not p or time.monotonic() >= p.deadline:
+            return False
+        if p.priority == "P0":
+            return True
+        parking = self.gatekeeper.parking
+        if parking and (parking.sleeping or (p.priority == "P2" and parking.suppress_chat)):
+            return False
+        if parking and p.kind == "parking_alarm" and (not parking.state.visit or parking.last_speed >= 2):
+            return False
+        if self.blackboard.cognitive_load == "high" or (p.kind != "parking_alarm" and time.monotonic() < self.gatekeeper.quiet_until_mono):
+            return False
+        return p.priority == "P1" or (
+            self.gatekeeper.proactivity_level != "quiet_guard" and self.gatekeeper.load_allows(p.kind)
         )
+
+    def _finish_playback(self):
+        p = self._playback
+        if p and p.complete:
+            self._playback = None
+            self.working_memory.finalize_active_turn()
+            self.gatekeeper.record_external_proactive(p.priority, track_unanswered=p.asks and p.question_heard)
+            if self.gatekeeper.parking:
+                self.gatekeeper.parking.save(True)
+            self.asr_vad.wakeword.mark_ai_turn_finished(is_proactive=True)
+
+    def on_sentence_ack(self, turn_uid: str, sentence_index: int, spoken_text: str):
+        p = self._playback
+        if p:
+            if not self._playback_allowed() or not p.acknowledge(turn_uid, sentence_index):
+                return
+            p.question_heard |= any(mark in spoken_text for mark in ("？", "?", "要不要", "还是", "好吗", "吗。"))
+            if len(p.heard) == 1 and p.kind.startswith(("scout_", "maneuver_")):
+                self.gatekeeper.record_external_proactive(p.priority, track_unanswered=False)
+        self.working_memory.ack_sentence(turn_uid, sentence_index, spoken_text)
+        self._finish_playback()
+
+    async def _handle_proactive_dispatch(
+        self, trigger_type: str, priority: PriorityTier, prompt: str, auto_photo: bool,
+    ) -> Playback | bool:
+        if not self.clients or self._dispatching:
+            return False
+        if self._playback and (priority != "P0" or self._playback.priority == "P0"):
+            return False
+        if priority != "P0" and (self.copilot_status in ("thinking", "speaking")
+                                 or (self._speak_task and not self._speak_task.done())):
+            return False
+        if not self.gatekeeper.can_emit_proactive(priority, kind=trigger_type):
+            return False
+        self._dispatching = True
+        try:
+            receipt = Playback(trigger_type, priority, time.monotonic() + 90)
+            await self.submit_dialogue(prompt, force_photo=auto_photo, is_proactive=True, proactive_kind=trigger_type)
+            self._playback = receipt
+            return receipt
+        finally:
+            self._dispatching = False
 
     async def advance_trip_day(self, target_day: int | None = None, scenario: str | None = None) -> dict[str, Any]:
         """跨天结算：将当前天浓缩为《Day N 共同经历编年史》，并推进至下一天行程。"""
         old_day = self.blackboard.trip_day
+        if self._playback:
+            await self.interrupt_speaking()
+        self.gatekeeper._pending_p1 = None
+        self.companion.game = None
         chronicle = await self.slow_brain.compile_day_chronicle(old_day, allow_llm_polish=True)
 
         next_day = int(target_day) if target_day is not None else (old_day + 1)
@@ -1108,6 +1206,8 @@ class CopilotOrchestrator:
         """单块前瞻实时流式音频推送：CosyVoice2 / 豆包流式首片到达即刻推给前端发声，无需等整句合成完！"""
         self.copilot_status = "speaking"
         effective_style = voice_override if voice_override else self.tts.voice_preset
+        if self._playback and self._playback.turn == turn_uid:
+            self._playback.planned.add(sentence_index)
         self.asr_vad.register_tts_spoken_text(sentence)
         spoken_variant = self.tts.lexicon.apply(sentence)
         if spoken_variant != sentence:
@@ -1137,6 +1237,11 @@ class CopilotOrchestrator:
             voice_override=voice_override,
         ):
             is_part = ";part=1" in raw_mime
+            if self._playback and self._playback.turn == turn_uid:
+                if not self._playback_allowed():
+                    return
+                if not is_part:
+                    self._playback.sent.add(sentence_index)
             clean_mime = raw_mime.split(";", 1)[0]
             if not registered_ref and clean_mime == "audio/wav" and len(audio_bytes) >= 24000:
                 registered_ref = True
@@ -1162,7 +1267,7 @@ class CopilotOrchestrator:
             )
             sent_count += 1
 
-        if sent_count == 0:
+        if sent_count == 0 and not self._playback:
             self.working_memory.ack_sentence(turn_uid, sentence_index, sentence)
 
     async def submit_dialogue(
@@ -1523,6 +1628,8 @@ class CopilotOrchestrator:
             if self._startup_check_announced:
                 return report
             await asyncio.sleep(1.4)
+            if self.parking.sleeping or self.parking.state.visit or self._playback:
+                return report
             if self._startup_check_announced or not self.clients or self.copilot_status != "idle":
                 return report
         self._startup_check_announced = True
@@ -1565,6 +1672,19 @@ class CopilotOrchestrator:
         self.copilot_status = "idle"
         await self.broadcast({"type": "turn_complete", "turn_id": turn_uid})
 
+    def _generation_finished(self, proactive: bool):
+        if proactive and self._playback:
+            self._playback.generated = True
+            if self._playback.sent != self._playback.planned or not self._playback.sent:
+                self._playback = None
+                self.working_memory.interrupt_active_turn()
+                self.asr_vad.wakeword.mark_ai_turn_finished(is_proactive=False)
+            else:
+                self._finish_playback()
+        else:
+            self.working_memory.finalize_active_turn()
+            self.asr_vad.wakeword.mark_ai_turn_finished(is_proactive=proactive)
+
     async def _run_dialogue_pipeline(
         self,
         user_text: str,
@@ -1576,6 +1696,9 @@ class CopilotOrchestrator:
         from_voice: bool = False,
     ) -> None:
         try:
+            if is_proactive and self._playback:
+                await self.broadcast({"type": "proactive_notice", "trigger_type": proactive_kind,
+                                      "priority": self._playback.priority})
             self.asr_vad.wakeword.mark_ai_turn_started(from_awake_dialogue=(not is_proactive))
             self.copilot_status = "thinking"
             await self.broadcast({"type": "status", "copilot_status": "thinking"})
@@ -1606,11 +1729,25 @@ class CopilotOrchestrator:
             if not is_proactive:
                 user_turn_uid = self.working_memory.append_user_turn(user_text, self.blackboard.trip_day)
 
-            turn_uid = self.working_memory.begin_assistant_turn(self.blackboard.trip_day)
+            turn_uid = self.working_memory.begin_assistant_turn(self.blackboard.trip_day, require_ack=is_proactive)
+            if is_proactive and self._playback:
+                self._playback.turn = turn_uid
+            local_reply = None
+            if not is_proactive:
+                local_reply = self.parking.listen(user_text, self.blackboard)
+                if local_reply and self.parking.state.visit and self.parking.state.visit.sunset and not self._cached_trip_profile["timelapse_interval_sec"]:
+                    self.parking.state.visit.sunset = False
+                    local_reply = "延时摄影目前已关闭，可以在设置里开启。"
+                if not local_reply:
+                    local_reply = self.companion.listen(user_text, self.blackboard, voice_emotion, time.monotonic())
+            elif proactive_kind in ("road_radio", "travel_story", "travel_wish", "parking_alarm", "parking_welcome"):
+                local_reply = user_text
 
             # 1. 极速静默切换快筛拦截 (<5ms)
-            if not is_proactive and (intent.is_quiet_cmd or intent.is_unquiet_cmd):
-                if intent.is_quiet_cmd:
+            if local_reply or (not is_proactive and (intent.is_quiet_cmd or intent.is_unquiet_cmd)):
+                if local_reply:
+                    reply = local_reply
+                elif intent.is_quiet_cmd:
                     self.gatekeeper.set_quiet_mode(30)
                     reply = "好嘞，切到静默护航模式陪你专心开半小时，只有前方极高危暗冰长下坡我再吭声，随时喊我！"
                 else:
@@ -1626,10 +1763,9 @@ class CopilotOrchestrator:
                 )
                 s_idx = self.working_memory.add_planned_sentence(turn_uid, reply)
                 await self._stream_sentence_to_hud(turn_uid, s_idx, reply, "local_fast_intent")
-                if not self.clients:
+                if not self.clients and not is_proactive:
                     self.working_memory.ack_sentence(turn_uid, s_idx, reply)
-                self.working_memory.finalize_active_turn()
-                self.asr_vad.wakeword.mark_ai_turn_finished(is_proactive=is_proactive)
+                self._generation_finished(is_proactive)
                 self.copilot_status = "idle"
                 await self.broadcast({"type": "turn_complete", "turn_id": turn_uid})
                 return
@@ -1883,7 +2019,7 @@ class CopilotOrchestrator:
                         moss_takeover=live_takeover,
                         send_subtitle=(s_idx != 0),
                     )
-                    if not self.clients:
+                    if not self.clients and not is_proactive:
                         self.working_memory.ack_sentence(turn_uid, s_idx, sentence)
                 await producer_task
             except asyncio.CancelledError:
@@ -1900,7 +2036,7 @@ class CopilotOrchestrator:
                 if updated_cap:
                     await self.broadcast({"type": "capsule_created", "capsule": updated_cap, "merged": True})
 
-            self.working_memory.finalize_active_turn()
+            self._generation_finished(is_proactive)
             if not is_proactive and active_capsule_id is None and reply_parts:
                 loc_nm = (
                     self.blackboard.nearest_milestone["name"]
@@ -1926,7 +2062,6 @@ class CopilotOrchestrator:
             elif active_capsule_id is not None:
                 await self.broadcast({"type": "memory_sync", "overview": self.build_memory_overview()})
 
-            self.asr_vad.wakeword.mark_ai_turn_finished(is_proactive=is_proactive)
             self.copilot_status = "idle"
             await self.broadcast({"type": "turn_complete", "turn_id": turn_uid})
 
@@ -1935,8 +2070,12 @@ class CopilotOrchestrator:
             self.copilot_status = "idle"
             raise
         except Exception as exc:
-            # 严守零弹窗红线：任何内部异常后台静默恢复 idle
-            self.working_memory.finalize_active_turn()
+            # 失败时仅保留已经播放的句子。
+            if is_proactive:
+                self._playback = None
+                self.working_memory.interrupt_active_turn()
+            else:
+                self.working_memory.finalize_active_turn()
             self.asr_vad.wakeword.mark_ai_turn_finished(is_proactive=is_proactive)
             self.copilot_status = "idle"
             await self.broadcast({"type": "status", "copilot_status": "idle", "debug_note": str(exc)})
@@ -2404,10 +2543,29 @@ async def post_camera_snap(req: CameraSnapRequest | None = None) -> dict[str, An
     }
 
 
+@app.post("/api/sim/parking")
+async def simulate_parking(seconds: int = 180):
+    gps = orchestrator.gps
+    if settings.run_mode != "mock_g318" or gps.state.gps_source != "mock_g318" or gps.is_phone_push_active():
+        return {"ok": False, "note": "仅桌面仿真可用，真实定位未改变"}
+    if seconds not in (0, 30, 180, 1200, 3600, 28800):
+        return {"ok": False, "note": "不支持该停留时间"}
+    gps.mock_parked = seconds > 0
+    gps.step_simulation_once(tick_sec=0)
+    orchestrator._sync_blackboard()
+    parking = orchestrator.parking
+    parking.tick(orchestrator.blackboard, "mock_g318")
+    if seconds:
+        parking.simulate_stop(orchestrator.blackboard, seconds)
+    await orchestrator.broadcast(orchestrator.build_hud_state())
+    return {"ok": True, "parking": parking.hud()}
+
+
 @app.post("/api/sim/control")
 async def post_sim_control(req: SimControlRequest) -> dict[str, Any]:
     if req.scenario == "active_route":
         orchestrator._sync_gps_active_route(activate=False)
+    orchestrator.gps.mock_parked = False
     info = orchestrator.gps.set_simulation(
         req.scenario,
         req.speed_multiplier,
@@ -2521,6 +2679,7 @@ async def post_create_trip(req: TripCreateRequest) -> dict[str, Any]:
         custom_guide_doc=req.custom_guide_doc,
         route_mode=req.route_mode,
     )
+    await orchestrator.interrupt_speaking()
     orchestrator.switch_active_trip_context(new_prof["trip_id"])
     await orchestrator.broadcast(orchestrator.build_hud_state())
     await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
@@ -2534,6 +2693,7 @@ async def post_create_trip(req: TripCreateRequest) -> dict[str, Any]:
 
 @app.post("/api/trips/switch")
 async def post_switch_trip(req: TripSwitchRequest) -> dict[str, Any]:
+    await orchestrator.interrupt_speaking()
     prof = orchestrator.switch_active_trip_context(req.trip_id)
     await orchestrator.broadcast(orchestrator.build_hud_state())
     await orchestrator.broadcast({"type": "memory_sync", "overview": orchestrator.build_memory_overview()})
@@ -2610,11 +2770,13 @@ async def post_prefetch_trip_corridor() -> dict[str, Any]:
 async def post_reset_current_trip(req: TripResetRequest | None = None) -> dict[str, Any]:
     dep_date = req.started_date if req else None
     clear_facts = bool(req.clear_companion_facts) if req else False
+    await orchestrator.interrupt_speaking()
     prof = orchestrator.trip_manager.reset_trip_for_departure(
         trip_id=orchestrator.active_trip_id,
         started_date=dep_date,
         clear_companion_facts=clear_facts,
     )
+    orchestrator.reset_companion()
     orchestrator.working_memory.restore_recent_from_db()
     orchestrator.blackboard.recent_capsule_id = None
     orchestrator.blackboard.trip_day = 1
@@ -2725,6 +2887,8 @@ async def get_dashboard_overview(trip_day: int | None = None) -> dict[str, Any]:
         "ok": True,
         "trip_id": orchestrator.active_trip_id,
         "current_day": orchestrator.blackboard.trip_day,
+        "parking": orchestrator.parking.overview(trip_day or orchestrator.blackboard.trip_day),
+        "companion": orchestrator.companion.overview(trip_day or orchestrator.blackboard.trip_day),
         "current_pos": {
             "lat": orchestrator.blackboard.lat,
             "lng": orchestrator.blackboard.lng,
@@ -3303,7 +3467,7 @@ async def ws_hud_endpoint(ws: WebSocket) -> None:
             elif mtype == "interrupt":
                 await orchestrator.interrupt_speaking()
             elif mtype == "sentence_ack":
-                orchestrator.working_memory.ack_sentence(
+                orchestrator.on_sentence_ack(
                     turn_uid=str(msg.get("turn_id", "")),
                     sentence_index=int(msg.get("sentence_index", 0)),
                     spoken_text=str(msg.get("spoken_text", "")),

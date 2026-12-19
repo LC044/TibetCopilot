@@ -26,11 +26,12 @@ class CognitiveLoadEstimator:
     """
     基于连续运动轨迹估算主驾当前注意力负荷：
     - high: 车速 > 95km/h (高速超车) | 近 2 分钟航向角累计偏转 >= 200° 且车速 >= 18km/h (连续发卡弯) | 3秒急刹骤降 >= 25km/h
-    - medium: 夜间行车 (19:30~06:30) 或车速 72~95km/h
+    - medium: 夜间行车 (19:30~06:00) 或车速 72~95km/h
     - low: 平直缓速巡航或观景停车
     """
 
     def __init__(self, window_sec: float = 120.0) -> None:
+        self.stable_cruise = False
         self.window_sec = window_sec
         self._samples: deque[tuple[float, float, float]] = deque()  # (monotonic_ts, speed_kmh, heading_deg)
 
@@ -66,9 +67,17 @@ class CognitiveLoadEstimator:
         else:
             level = "low"
 
+        recent = [p for p in pts if ts - p[0] <= 65]
+        speeds = [p[1] for p in recent]
+        self.stable_cruise = (
+            level == "medium" and not is_night and yaw_sum < 15 and min(speeds) >= 72
+            and max(speeds) - min(speeds) <= 6 and ts - recent[0][0] >= 60
+            and all(b[0] - a[0] <= 3 for a, b in zip(recent, recent[1:]))
+        )
         return (level, round(yaw_sum, 1), round(decel_3s, 1))
 
     def reset(self) -> None:
+        self.stable_cruise = False
         self._samples.clear()
 
 
@@ -106,6 +115,7 @@ class WorldStateBlackboard:
     decel_3s_kmh: float = 0.0
     cognitive_load: CognitiveLoadLevel = "low"
     persona_stance: PersonaStance = "chill_banter"
+    stable_cruise: bool = False
     driver_mood_hint: str = "neutral"
     quiet_remaining_min: int = 0
 
@@ -180,6 +190,7 @@ class WorldStateBlackboard:
             self.prefetched_brief = prefetched_brief
 
         load_lvl, yaw_sum, decel = self._load_estimator.push_sample(self.speed_kmh, self.heading_deg, now_mono=mono)
+        self.stable_cruise = self._load_estimator.stable_cruise
         self.cognitive_load = load_lvl
         self.yaw_change_2min_deg = yaw_sum
         self.decel_3s_kmh = decel

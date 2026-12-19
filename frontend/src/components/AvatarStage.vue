@@ -14,6 +14,7 @@ import { useHandsFreeVad, type VoiceprintInfo, type WakewordInfo } from '../comp
 type VoicePresetId = VoiceChoiceId
 
 const props = defineProps<{
+  parkingPose?: string
   avatarModelId: string
   personalityPreset: PersonalityId
   emotion: 'happy' | 'excited' | 'care' | 'warn' | 'thinking' | 'calm'
@@ -818,6 +819,7 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
       <!-- MOSS 550W 红眼核心 或 Live2D 角色 -->
       <MossCoreStage
         v-if="activeAvatarId === 'moss_core'"
+        :parking-pose="parkingPose"
         :emotion="emotion"
         :status="effectiveStatus"
         :mouth-open="mouthOpen"
@@ -829,6 +831,7 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
         v-else
         ref="live2dStageRef"
         :avatar-id="activeAvatarId"
+        :parking-pose="parkingPose"
         :emotion="emotion"
         :status="effectiveStatus"
         :mouth-open="mouthOpen"

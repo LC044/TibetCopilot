@@ -1,6 +1,6 @@
 """
 TibetCopilot 本地 RTX 4090 超拟真语音合成微服务 (基于阿里开源 FunAudioLLM/CosyVoice2-0.5B)：
-- 原生 FP16 CUDA + TorchScript JIT (`flow.encoder.fp16.zip`) 加速 + 启动预热 (Warmup) + `add_zero_shot_spk` 声纹特征常驻显存缓存；
+- FP16 CUDA Graph 语音解码加速 + 启动预热 (Warmup) + `add_zero_shot_spk` 声纹特征常驻显存缓存；
 - 100% 离线车规级中文自驾文本数字/单位规范化 (`G318` -> `G三一八`、`4298m` -> `四千二百九十八米`、`-8℃` -> `零下八度`)，杜绝断网访问 ModelScope 卡顿；
 - 完整适配座舱 6 大声线预设 (`xiaoyi` / `xiaoxiao` / `xiaoni` 陕西方言指令 / `yunxi` / `yunjian` / `moss` 550W 低沉男声)；
 - 支持在 `data/models/cosyvoice_prompts/<preset>.wav` (+ 同名 `.txt`) 放置任意 3~8 秒真人参考干声实现零样本音色替换。
@@ -279,13 +279,9 @@ class CosyVoice2Runtime:
         self.ready: bool = False
 
     def load(self) -> None:
-        # 屏蔽 CosyVoiceFrontEnd 启动时访问外网 ModelScope 拉取 wetext FST 的 403 超时，实现 100% 纯离线极速冷启动
-        import cosyvoice.cli.frontend as cv_fe  # type: ignore
-
-        cv_fe.use_ttsfrd = False
-        cv_fe.ZhNormalizer = None
-        cv_fe.EnNormalizer = None
-
+        # This standalone service normalizes locally. CosyVoice imports wetext
+        # inside the constructor, which otherwise queries ModelScope on startup.
+        sys.modules.setdefault("wetext", None)
         from cosyvoice.cli.cosyvoice import CosyVoice2  # type: ignore
 
         t0 = time.perf_counter()
@@ -300,10 +296,21 @@ class CosyVoice2Runtime:
             load_vllm=False,
             fp16=self.fp16,
         )
+        self.decode_mode = "native"
+        if self.fp16 and os.getenv("COSY_CUDA_GRAPH", "1") != "0":
+            try:
+                from cosy_decode import install_fast_decode
+
+                install_fast_decode(self.engine.model.llm)
+                self.decode_mode = "cuda_graph"
+            except Exception as exc:
+                print(f"[CosyVoice2] Using native decoder: {exc!r}")
         self.sample_rate = int(getattr(self.engine, "sample_rate", 24000))
         self._moss_reverb_ir = self._build_moss_550w_reverb_ir(self.sample_rate)
         self._register_builtin_and_custom_voices()
         self._warmup()
+        if self.fp16:
+            torch.cuda.synchronize()  # Never advertise a failed CUDA context as ready.
         self.ready = True
         print(
             f"[CosyVoice2] Ready in {time.perf_counter() - t0:.2f}s | sample_rate={self.sample_rate}Hz | "
@@ -838,6 +845,7 @@ def get_health() -> dict[str, Any]:
         "device": runtime_holder.device,
         "fp16": runtime_holder.fp16,
         "jit": runtime_holder.load_jit,
+        "decode_mode": runtime_holder.decode_mode,
         "sample_rate": runtime_holder.sample_rate,
         "vram_allocated_mb": vram_mb,
         "presets": list(runtime_holder.registered_presets.keys()),

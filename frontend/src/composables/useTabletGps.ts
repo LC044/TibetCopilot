@@ -24,6 +24,7 @@ export function useTabletGps() {
   let watchId: number | null = null
   let noteTimer = 0
   let keepaliveTimer = 0
+  let lastPositionAt = 0
   let lastFix: LastFixPayload | null = null
 
   function setNote(msg: string, autoClearMs = 0) {
@@ -65,6 +66,7 @@ export function useTabletGps() {
     const hasAlt = c.altitude !== null && !Number.isNaN(c.altitude) && Math.abs(c.altitude) > 1
     setNote(hasAlt ? `真GPS (±${acc}m · ${Math.round(c.altitude!)}m)` : `真GPS (±${acc}m)`)
 
+    lastPositionAt = Date.now()
     lastFix = {
       lat: c.latitude,
       lng: c.longitude,
@@ -142,7 +144,7 @@ export function useTabletGps() {
 
     // 3) 驻车/桌面静止 15s 保活心跳
     keepaliveTimer = window.setInterval(() => {
-      if (tabletGpsActive.value && lastFix) {
+      if (tabletGpsActive.value && lastFix && Date.now() - lastPositionAt >= 12000 && (lastFix.spd ?? 0) < 0.55) {
         void pushFix(lastFix, true)
       }
     }, 15000)

@@ -188,12 +188,11 @@ class GPSService:
         self.serial_connected: bool = False
         self.phone_packets_received: int = 0
         self._last_phone_push_mono: float = 0.0
-        self._real_drive_active_sec: float = 0.0
-        self._last_real_tick_mono: float = 0.0
+        self.mock_parked = False
+        self._serial_fix_mono = 0.0
         self._speed_multiplier: float = 8.0
         self._sim_progress: float = 0.0
         self._hairpin_phase: int = 0
-        self._driving_start_ts: float = time.monotonic()
         self._active_route_scenario: dict[str, Any] | None = None
         self._running = False
         self._task: asyncio.Task[None] | None = None
@@ -385,12 +384,6 @@ class GPSService:
         elif self.state.simulated:
             self.state.satellites = 16
 
-        if self._last_real_tick_mono > 0 and (now - self._last_real_tick_mono) <= 60.0:
-            if self.state.speed_kmh >= 5.0:
-                self._real_drive_active_sec += now - self._last_real_tick_mono
-        self._last_real_tick_mono = now
-        self.state.continuous_driving_min = round(self._real_drive_active_sec / 60.0, 1)
-
         self._last_phone_push_mono = now
         self.phone_packets_received += 1
         self.state.simulated = False
@@ -413,7 +406,6 @@ class GPSService:
 
     async def start(self) -> None:
         self._running = True
-        self._driving_start_ts = time.monotonic()
         self._task = asyncio.create_task(self._loop())
 
     async def stop(self) -> None:
@@ -446,6 +438,8 @@ class GPSService:
                 raw = await asyncio.to_thread(ser.readline)
                 line = raw.decode("ascii", errors="ignore")
                 if parse_nmea_sentence(line, self.state):
+                    if "RMC," in line:
+                        self._serial_fix_mono = time.monotonic()
                     self.state.gps_source = "usb_serial"
                     self._record_history()
                 await asyncio.sleep(0.05)
@@ -456,8 +450,23 @@ class GPSService:
                 self.state.gps_source = "mock_g318"
             await self._sim_loop()
 
+    @property
+    def fix_fresh(self) -> bool:
+        if self.state.gps_source == "phone_push":
+            return self.is_phone_push_active(stale_sec=30)
+        if self.state.gps_source == "usb_serial":
+            return self.serial_connected and 0 < self._serial_fix_mono and time.monotonic() - self._serial_fix_mono < 10
+        return self.run_mode == "mock_g318"
+
+    @property
+    def driving_clock_scale(self) -> float:
+        return max(1.0, self._speed_multiplier * 0.5) if self.state.simulated else 1.0
+
     def step_simulation_once(self, tick_sec: float = 1.0) -> TelemetrySnapshot:
         """单步推进当前仿真剧本（支持 active_route 任意自定义路线及 G318 经典险段）。"""
+        if self.mock_parked:
+            self.state.speed_kmh = 0
+            return self.state
         scen = self._resolve_scenario()
         wps = scen["waypoints"]
         seg_count = max(1, len(wps) - 1)
@@ -491,8 +500,6 @@ class GPSService:
         else:
             self._scenario_net_hint = self.state.forced_network_tier
 
-        elapsed_min = ((time.monotonic() - self._driving_start_ts) / 60.0) * max(1.0, self._speed_multiplier * 0.5)
-        self.state.continuous_driving_min = round(elapsed_min, 1)
         self._record_history()
         return self.state
 

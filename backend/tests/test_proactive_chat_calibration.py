@@ -217,9 +217,9 @@ async def test_tunnel_exit_reveal_fog_wakeup_and_unified_backoff(tmp_path: Path)
     assert dispatched[0][0] == "scout_tunnel_exit"
     # Gatekeeper 全局主动时钟已同步，避免紧接着再发沉默破冰
     assert gk.last_proactive_mono == 112.0
-    assert gk.awaiting_user_reply_since == 112.0
+    assert gk.awaiting_user_reply_since == 0.0  # 出隧道感叹不要求回应
 
-    # 3. 车主 50 秒未回话 -> 未回应退避连击自动 +1，但前方突入高山浓雾 (P1) 依然被微状态机及时唤醒护航！
+    # 3. 车主 50 秒未回话，陈述不计拒答，但前方突入高山浓雾 (P1) 依然被微状态机及时唤醒护航！
     rig.inject_external_frame("front", _make_dashcam_dense_fog_frame(), mark_live=True)
     for t_fog in (160.0, 163.0):
         current_clock["mono"] = t_fog
@@ -227,7 +227,7 @@ async def test_tunnel_exit_reveal_fog_wakeup_and_unified_backoff(tmp_path: Path)
             telemetry={"speed_kmh": 38.0, "heading_deg": 272.0},
             now_mono=t_fog,
         )
-    assert gk.unanswered_p2_streak == 1
+    assert gk.unanswered_p2_streak == 0
     assert ev_fog is not None
     assert ev_fog["priority"] == "P1"
     assert ev_fog["category"] == "dense_fog_cloud"
