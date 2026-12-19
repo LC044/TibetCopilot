@@ -753,6 +753,41 @@ for idx in range(max_dev):
         )
         return (img, False)
 
+    async def preview_jpeg(
+        self,
+        slot: str = "front",
+        lat: float = 30.0,
+        lng: float = 101.8,
+        altitude_m: float = 2500.0,
+        milestone_name: str = "自驾沿线",
+        max_width: int = 480,
+        quality: int = 68,
+    ) -> tuple[bytes | None, bool]:
+        """设置面板轻量预览帧：不落盘、不广播、不触发手账胶囊；物理机位尚未出帧时返回 (None, False)。"""
+        slot_k = slot if slot in self.slot_mapping else "front"
+        src = str(self.slot_mapping.get(slot_k, "mock"))
+        is_mock = not src.isdigit() and not self._is_video_file_source(src)
+        frame = self._latest_frames.get(slot_k)
+        is_live = slot_k in self._live_uvc_slots
+        if frame is None:
+            if not is_mock:
+                return None, False
+            frame = await asyncio.to_thread(
+                self._render_slot_mock_view, slot_k, milestone_name, altitude_m, lat, lng, ""
+            )
+        img_ref = frame
+
+        def _encode() -> bytes:
+            im = img_ref.copy()
+            if im.width > max_width:
+                im = im.resize((max_width, max(1, int(im.height * max_width / im.width))), Image.BILINEAR)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=quality)
+            return buf.getvalue()
+
+        data = await asyncio.to_thread(_encode)
+        return data, is_live
+
     async def capture_views(
         self,
         slots: list[str] | None,

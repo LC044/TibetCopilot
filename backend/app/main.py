@@ -31,6 +31,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .audio import LocalASRVADService
+from .auth import AccessGateMiddleware, access_password_enabled, is_ws_authorized
+from .auth import router as auth_router
 from .blackboard import WorldStateBlackboard
 from .diagnostics import build_preflight_report
 from .brain import (
@@ -2189,6 +2191,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# 公网访问密码闸门（ACCESS_PASSWORD 留空时不拦截，本地开发零影响）
+app.add_middleware(AccessGateMiddleware)
+app.include_router(auth_router)
 
 
 @app.get("/api/health")
@@ -2609,6 +2614,32 @@ async def get_camera_devices(refresh: bool = False) -> dict[str, Any]:
     """列出主机直连摄像头设备与各机位当前配置，供设置面板选择摄像头。"""
     res = await orchestrator.camera_rig.list_camera_devices(force_refresh=refresh)
     return {"ok": True, **res}
+
+
+@app.get("/api/camera/preview")
+async def get_camera_preview(slot: str = "front", width: int = 480) -> Response:
+    """设置面板摄像头实时预览帧（不落盘、不广播、不触发手账胶囊）。"""
+    max_w = max(240, min(960, int(width or 480)))
+    nearest_name = (
+        orchestrator.blackboard.nearest_milestone["name"]
+        if orchestrator.blackboard.nearest_milestone
+        else "G318"
+    )
+    data, is_live = await orchestrator.camera_rig.preview_jpeg(
+        slot=slot,
+        lat=orchestrator.blackboard.lat,
+        lng=orchestrator.blackboard.lng,
+        altitude_m=orchestrator.blackboard.altitude_m,
+        milestone_name=nearest_name,
+        max_width=max_w,
+    )
+    if data is None:
+        return Response(status_code=204, headers={"Cache-Control": "no-store", "X-Camera-Live": "0"})
+    return Response(
+        content=data,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store", "X-Camera-Live": "1" if is_live else "0"},
+    )
 
 
 @app.post("/api/camera/select")
@@ -3565,6 +3596,11 @@ async def delete_voiceprint(role: str | None = None) -> dict[str, Any]:
 
 @app.websocket("/ws/hud")
 async def ws_hud_endpoint(ws: WebSocket) -> None:
+    if access_password_enabled() and not is_ws_authorized(ws):
+        # 4401 自定义关闭码：通知前端停止重连并弹出访问密码登录闸门
+        await ws.accept()
+        await ws.close(code=4401, reason="access password required")
+        return
     await ws.accept()
     if ws.url.port:
         orchestrator._active_http_port = int(ws.url.port)

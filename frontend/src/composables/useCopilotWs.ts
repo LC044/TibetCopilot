@@ -1253,8 +1253,13 @@ export function useCopilotWs() {
       } catch {}
     }
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       connected.value = false
+      if (ev.code === 4401) {
+        // 服务端开启了访问密码闸门且当前未登录/会话过期：停止自动重连，通知界面弹出密码登录
+        window.dispatchEvent(new Event('tc-auth-required'))
+        return
+      }
       reconnectTimer = window.setTimeout(connect, 1800)
     }
   }

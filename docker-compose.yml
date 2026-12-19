@@ -24,5 +24,7 @@ services:
       LLM_CHAT_BASE_URL: "${LLM_CHAT_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}"
       LLM_CHAT_MODEL: "${LLM_CHAT_MODEL:-qwen-vl-plus}"
       AMAP_WEB_KEY: "${AMAP_WEB_KEY:-}"
+      ACCESS_PASSWORD: "${ACCESS_PASSWORD:-}"
+      ACCESS_SESSION_HOURS: "${ACCESS_SESSION_HOURS:-168}"
     volumes:
       - ./data:/app/data

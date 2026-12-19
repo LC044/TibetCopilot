@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import HudIcon, { stripEmoji } from './HudIcon.vue'
 import Live2dAvatarCanvas, {
   AVATAR_PRESETS,
@@ -210,6 +210,46 @@ const cameraLoading = ref(false)
 const cameraSwitching = ref(false)
 const cameraNote = ref('')
 let cameraNoteTimer = 0
+const cameraPreviewTick = ref(0)
+const cameraPreviewError = ref(false)
+const cameraPreviewReady = ref(false)
+let cameraPreviewTimer = 0
+
+const cameraPreviewSrc = computed(() => {
+  const slot = cameraSlotEditing.value
+  return `/api/camera/preview?slot=${encodeURIComponent(slot)}&t=${cameraPreviewTick.value}`
+})
+
+const cameraPreviewActive = computed(
+  () => activePopover.value === 'studio' && studioTab.value === 'audio',
+)
+
+function stopCameraPreviewLoop() {
+  if (cameraPreviewTimer) {
+    clearInterval(cameraPreviewTimer)
+    cameraPreviewTimer = 0
+  }
+}
+
+function startCameraPreviewLoop() {
+  stopCameraPreviewLoop()
+  cameraPreviewError.value = false
+  cameraPreviewReady.value = false
+  cameraPreviewTick.value += 1
+  cameraPreviewTimer = window.setInterval(() => {
+    cameraPreviewTick.value += 1
+  }, 1200)
+}
+
+function onCameraPreviewLoad() {
+  cameraPreviewError.value = false
+  cameraPreviewReady.value = true
+}
+
+function onCameraPreviewError() {
+  cameraPreviewError.value = true
+  cameraPreviewReady.value = false
+}
 
 function showCameraNote(msg: string, autoClearMs = 3600) {
   cameraNote.value = msg
@@ -264,6 +304,9 @@ async function selectCameraSource(slot: string, source: string) {
       cameraDevices.value = data.devices || cameraDevices.value
       const label = source === 'mock' ? '仿真画面' : cameraDevices.value.find((d) => d.index === source)?.label || `摄像头 #${source}`
       showCameraNote(`${CAMERA_SLOT_LABELS[slot] || slot} 已切换为 ${label}`)
+      // 切换后立刻刷新预览帧
+      cameraPreviewError.value = false
+      cameraPreviewTick.value += 1
     } else if (data?.error === 'device_already_assigned') {
       showCameraNote('该摄像头已分配给其他机位，请先在该机位释放')
     } else if (data?.error === 'invalid_source') {
@@ -281,7 +324,19 @@ async function selectCameraSource(slot: string, source: string) {
 watch([activePopover, studioTab], ([pop, tab]) => {
   if (pop === 'studio' && tab === 'audio') {
     void refreshCameraDevices()
+    startCameraPreviewLoop()
+  } else {
+    stopCameraPreviewLoop()
   }
+})
+
+watch(cameraSlotEditing, () => {
+  if (cameraPreviewActive.value) startCameraPreviewLoop()
+})
+
+onUnmounted(() => {
+  stopCameraPreviewLoop()
+  if (cameraNoteTimer) clearTimeout(cameraNoteTimer)
 })
 
 const customWakeInput = ref(
@@ -743,6 +798,31 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
                 {{ s.label }}
                 <span v-if="cameraSlots[s.id]?.live" class="camera-live-dot"></span>
               </button>
+            </div>
+            <div class="camera-preview-box">
+              <img
+                v-if="cameraPreviewTick > 0"
+                :src="cameraPreviewSrc"
+                class="camera-preview-img"
+                :class="{ hidden: !cameraPreviewReady }"
+                alt="摄像头实时预览"
+                @load="onCameraPreviewLoad"
+                @error="onCameraPreviewError"
+              />
+              <div v-if="cameraPreviewError" class="camera-preview-mask">
+                暂无画面：摄像头未连接或正在重连…
+              </div>
+              <div v-else-if="!cameraPreviewReady" class="camera-preview-mask">预览加载中…</div>
+              <div class="camera-preview-tag" :class="{ live: cameraSlots[cameraSlotEditing]?.live }">
+                {{ CAMERA_SLOT_LABELS[cameraSlotEditing] || cameraSlotEditing }} ·
+                {{
+                  cameraSlots[cameraSlotEditing]?.live
+                    ? '实时'
+                    : cameraSlots[cameraSlotEditing]?.mode === 'mock'
+                      ? '仿真画面'
+                      : '等待画面'
+                }}
+              </div>
             </div>
             <select
               class="mic-select"
@@ -1526,6 +1606,58 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.camera-preview-box {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #05070c;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.camera-preview-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: opacity 0.15s ease;
+}
+
+.camera-preview-img.hidden {
+  opacity: 0;
+}
+
+.camera-preview-mask {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 12px;
+  text-align: center;
+  font-size: 12px;
+  color: #94a3b8;
+  background: rgba(5, 7, 12, 0.78);
+}
+
+.camera-preview-tag {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: #cbd5e1;
+  background: rgba(8, 12, 20, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+
+.camera-preview-tag.live {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.55);
 }
 
 .vp-box {

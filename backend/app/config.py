@@ -95,6 +95,11 @@ class Settings(BaseSettings):
     parking_resume_sec: int = 8
     geofence_radius_km: float = 3.0
 
+    # 8. 公网访问密码闸门 (可选)：留空 = 不校验（本地开发 / 车载局域网）；配置 ACCESS_PASSWORD 后
+    #    所有 /api/* 与 /ws/hud 均需先输入该密码登录，会话有效期由 ACCESS_SESSION_HOURS 控制（默认 168 小时 = 7 天）
+    access_password: str = ""
+    access_session_hours: float = 168.0
+
     @staticmethod
     def _resolve_root_path(raw: str) -> str:
         if not raw:

@@ -482,6 +482,12 @@ def test_camera_device_list_and_select_api() -> None:
         assert d2["slot"] == "front"
         assert d2["slots"]["front"]["mode"] == "mock"
 
+        # 设置面板摄像头预览帧：mock 机位应返回合法 JPEG，且不污染手账/广播
+        rp = client.get("/api/camera/preview?slot=front")
+        assert rp.status_code == 200
+        assert rp.headers.get("content-type", "").startswith("image/jpeg")
+        assert rp.content[:2] == b"\xff\xd8"
+
         r3 = client.post("/api/camera/select", json={"slot": "front", "source": "/no/such/video.mp4"})
         assert r3.status_code == 200
         assert r3.json().get("ok") is False

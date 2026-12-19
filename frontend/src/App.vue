@@ -8,6 +8,7 @@ import TelemetryHud from './components/TelemetryHud.vue'
 import RoadbookCard from './components/RoadbookCard.vue'
 import WindowSnap from './components/WindowSnap.vue'
 import { useCopilotWs } from './composables/useCopilotWs'
+import { useAccessGuard } from './composables/useAccessGuard'
 import { useTabletGps } from './composables/useTabletGps'
 import { useWakeLock } from './composables/useWakeLock'
 
@@ -58,6 +59,13 @@ const {
 } = useCopilotWs()
 
 useWakeLock()
+const {
+  gateVisible: authGateVisible,
+  password: authPassword,
+  error: authError,
+  submitting: authSubmitting,
+  submitPassword: submitAuthPassword,
+} = useAccessGuard()
 const { tabletGpsActive, tabletGpsNote, toggleTabletGps } = useTabletGps()
 const showPreflightDrawer = ref(false)
 const drawerInitialTab = ref<'trip' | 'vocab' | 'models' | 'preflight'>('trip')
@@ -320,6 +328,30 @@ async function toggleQuiet() {
       </div>
     </section>
   </main>
+
+  <!-- 公网访问密码闸门：仅当服务端配置 ACCESS_PASSWORD 时出现，输入密码即可进入 -->
+  <div v-if="authGateVisible" class="access-gate">
+    <form class="access-card" autocomplete="on" @submit.prevent="submitAuthPassword">
+      <div class="access-brand">TIBETCOPILOT</div>
+      <h1>小周 · 副驾登录</h1>
+      <p class="access-sub">请输入访问密码进入车载旅伴控制台</p>
+      <input
+        v-model="authPassword"
+        class="access-input"
+        type="password"
+        name="password"
+        placeholder="访问密码"
+        autocomplete="current-password"
+        autofocus
+        :disabled="authSubmitting"
+      />
+      <p v-if="authError" class="access-err">{{ authError }}</p>
+      <button class="access-btn" type="submit" :disabled="authSubmitting">
+        {{ authSubmitting ? '验证中…' : '进入' }}
+      </button>
+      <div class="access-foot">会话默认 7 天有效 · 仅限本人设备使用</div>
+    </form>
+  </div>
 </template>
 
 <style scoped>
@@ -529,5 +561,89 @@ async function toggleQuiet() {
     height: auto;
     overflow-y: visible;
   }
+}
+
+/* 公网访问密码闸门 (OLED 暗黑防眩光) */
+.access-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: #090a0f;
+}
+.access-card {
+  width: min(92vw, 380px);
+  padding: 30px 26px 24px;
+  border-radius: 22px;
+  background: #11131b;
+  border: 1px solid #232838;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  color: #f2f5fa;
+}
+.access-brand {
+  font-size: 12px;
+  letter-spacing: 0.14em;
+  color: #6f7a93;
+  margin-bottom: 8px;
+}
+.access-card h1 {
+  margin: 0 0 4px;
+  font-size: 22px;
+  font-weight: 650;
+  color: #f2f5fa;
+}
+.access-sub {
+  margin: 0 0 20px;
+  font-size: 13px;
+  color: #8a94ab;
+}
+.access-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 13px 14px;
+  border-radius: 12px;
+  border: 1px solid #2a3044;
+  background: #0b0d14;
+  color: #f2f5fa;
+  font-size: 16px;
+  outline: none;
+}
+.access-input:focus {
+  border-color: #3d7bff;
+  box-shadow: 0 0 0 3px rgba(61, 123, 255, 0.22);
+}
+.access-err {
+  margin: 12px 0 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: rgba(248, 113, 113, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  color: #fca5a5;
+  font-size: 13px;
+}
+.access-btn {
+  width: 100%;
+  margin-top: 18px;
+  padding: 13px 14px;
+  border: 0;
+  border-radius: 12px;
+  background: #3d7bff;
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.access-btn:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+.access-foot {
+  margin-top: 16px;
+  text-align: center;
+  font-size: 12px;
+  color: #5b647a;
 }
 </style>
