@@ -266,6 +266,9 @@ class FastBrain:
             self.network_tier = "L2"
         return (self.network_tier, self.last_rtt_ms)
 
+    PROBE_INTERVAL_HEALTHY_SEC = 10.0
+    PROBE_INTERVAL_DEGRADED_SEC = 3.0
+
     async def _probe_loop(self, get_sim_hint: Callable[[], str | None]) -> None:
         while self._running:
             hint = get_sim_hint()
@@ -284,7 +287,8 @@ class FastBrain:
                 continue
 
             await self.probe_network_once()
-            await asyncio.sleep(3.0)
+            # L1 健康时降低对云端 /models 接口的探测频率；弱网/断网时保持 3s 快速恢复探测
+            await asyncio.sleep(PROBE_INTERVAL_HEALTHY_SEC if self.network_tier == "L1" else PROBE_INTERVAL_DEGRADED_SEC)
 
     def _build_deterministic_facts(self, user_text: str, blackboard: WorldStateBlackboard) -> str:
         """L2/L3 确定性代码预检索：把安全知识、前方补给查准喂给模型，消灭小模型工具调用幻觉。"""

@@ -10,6 +10,7 @@ TibetCopilot Agent 2.0 核心架构全量验收测试套件：
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import piexif
@@ -20,11 +21,12 @@ from app.audio import LocalASRVADService
 from app.blackboard import WorldStateBlackboard
 from app.brain import AttentionGatekeeper, SlowBrain
 from app.config import ROOT_DIR, Settings
-from app.main import app
+from app.main import app, orchestrator
 from app.memory import (
     CapsuleService,
     MemoryRecallEngine,
     WorkingMemory,
+    connect_memory_db,
     ensure_trip,
 )
 from app.roadbook import RoadbookRepository
@@ -424,8 +426,72 @@ def test_phone_gps_push_and_startup_preflight_diagnostics() -> None:
         assert d2["used_roadbook_altitude_fallback"] is True
         assert d2["altitude_m"] >= 4500.0
 
+        # 3. 弱网断点续传：IndexedDB 队列补传的带原始时间戳历史点位按 recorded_at 回填黑匣子，
+        #    不扰动实时 HUD 位置，且重复补传自动去重
+        old_ts_ms = int((time.time() - 3600) * 1000)
+        replay_body = {
+            "lat": 29.7012,
+            "lng": 98.0215,
+            "alt": 5100,
+            "spd": 8.0,
+            "hdg": 270,
+            "ts": old_ts_ms,
+            "device": "nova12_ultra",
+        }
+        r3 = client.post("/api/gps/push", json=replay_body)
+        assert r3.status_code == 200
+        d3 = r3.json()
+        assert d3["ok"] is True
+        assert d3["gps_source"] == "phone_push_replay"
+        assert d3["backfilled"] is True
+        assert d3["deduped"] is False
+        assert len(d3["recorded_at"]) == 19  # 'YYYY-MM-DD HH:MM:SS' 本地时间
+        # 回放点不改变当前实时坐标（停留在 d2 的位置）
+        assert abs(orchestrator.gps.state.lat - 29.7158) < 1e-4
+        # 重复补传同一点自动去重
+        r3b = client.post("/api/gps/push", json=replay_body)
+        assert r3b.status_code == 200
+        assert r3b.json()["deduped"] is True
+        # 清理测试回填的假历史点，避免污染本地开发库足迹
+        with connect_memory_db(Settings().db_path) as conn:
+            conn.execute(
+                "DELETE FROM telemetry_logs WHERE lat = ? AND lng = ?",
+                (29.7012, 98.0215),
+            )
+            conn.commit()
+
         # 测完恢复仿真巡航
         client.post("/api/sim/control", json={"scenario": "zheduoshan", "speed_multiplier": 8.0})
+
+
+def test_camera_device_list_and_select_api() -> None:
+    """设置面板摄像头选择：设备枚举、机位热切换（mock/物理索引）、非法源拒绝与原配置恢复。"""
+    with TestClient(app) as client:
+        r = client.get("/api/camera/devices")
+        assert r.status_code == 200
+        d = r.json()
+        assert d["ok"] is True
+        assert "slots" in d and "devices" in d
+        assert "front" in d["slots"]
+        orig_front = d["slots"]["front"]["source"]
+
+        r2 = client.post("/api/camera/select", json={"slot": "front", "source": "mock"})
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["ok"] is True
+        assert d2["slot"] == "front"
+        assert d2["slots"]["front"]["mode"] == "mock"
+
+        r3 = client.post("/api/camera/select", json={"slot": "front", "source": "/no/such/video.mp4"})
+        assert r3.status_code == 200
+        assert r3.json().get("ok") is False
+        assert r3.json().get("error") == "invalid_source"
+
+        # 恢复原配置，避免污染本地 camera_slots.json
+        r4 = client.post("/api/camera/select", json={"slot": "front", "source": orig_front})
+        assert r4.status_code == 200
+        assert r4.json()["ok"] is True
+        assert r4.json()["slots"]["front"]["source"] == orig_front
 
 
 @pytest.mark.asyncio

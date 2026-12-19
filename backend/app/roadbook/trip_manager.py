@@ -1374,7 +1374,7 @@ class TripManager:
                 SELECT recorded_at, lat, lng, altitude_m, speed_kmh
                 FROM telemetry_logs
                 WHERE trip_id = ? AND is_simulated = 0
-                ORDER BY id ASC
+                ORDER BY recorded_at ASC, id ASC
                 """,
                 (trip_id,),
             ).fetchall()
@@ -1386,7 +1386,7 @@ class TripManager:
                     SELECT recorded_at, lat, lng, altitude_m, speed_kmh
                     FROM telemetry_logs
                     WHERE trip_id = ?
-                    ORDER BY id ASC
+                    ORDER BY recorded_at ASC, id ASC
                     """,
                     (trip_id,),
                 ).fetchall()
@@ -1667,7 +1667,7 @@ class TripManager:
                     SELECT id, recorded_at, lat, lng, altitude_m, speed_kmh, heading_deg, is_simulated
                     FROM telemetry_logs
                     WHERE trip_id = ? AND is_simulated = 0
-                    ORDER BY id ASC
+                    ORDER BY recorded_at ASC, id ASC
                     """,
                     (trip_id,),
                 ).fetchall()
@@ -1677,7 +1677,7 @@ class TripManager:
                     SELECT id, recorded_at, lat, lng, altitude_m, speed_kmh, heading_deg, is_simulated
                     FROM telemetry_logs
                     WHERE trip_id = ?
-                    ORDER BY id ASC
+                    ORDER BY recorded_at ASC, id ASC
                     """,
                     (trip_id,),
                 ).fetchall()

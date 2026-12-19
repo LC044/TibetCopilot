@@ -12,9 +12,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -88,14 +91,20 @@ class CameraRigService:
         self.slot_mapping = slot_mapping or {"front": "0", "left": "mock", "right": "mock"}
         self.run_mode = run_mode
         self.enable_hybrid_uvc = enable_hybrid_uvc
+        self._store_path = self.trips_dir / "camera_slots.json"
+        self._probe_cache_devices: list[dict[str, Any]] = []
+        self._probe_cache_mono: float = 0.0
 
         self._latest_frames: dict[str, Image.Image] = {}
         self._live_uvc_slots: set[str] = set()
+        self._uvc_tasks: dict[str, asyncio.Task[None]] = {}
         self._video_tasks: dict[str, asyncio.Task[None]] = {}
         self._video_status: dict[str, dict[str, Any]] = {}
         self._onset_latch: OnsetLatchSnapshot | None = None
         self._running = False
         self._tasks: list[asyncio.Task[None]] = []
+
+        self._load_saved_slots()
 
     @property
     def available_slots(self) -> list[str]:
@@ -127,16 +136,237 @@ class CameraRigService:
         self._running = True
         for slot, src in list(self.slot_mapping.items()):
             if src.isdigit() and (self.run_mode == "real" or self.enable_hybrid_uvc):
-                task = asyncio.create_task(self._uvc_slot_loop(slot, int(src)))
-                self._tasks.append(task)
+                self._launch_uvc_slot(slot, int(src))
             elif self._is_video_file_source(src):
                 await self.mount_video_source(slot=slot, video_path=src, speed_multiplier=1.0, start_sec=0.0, loop=True)
+
+    def _launch_uvc_slot(self, slot: str, device_index: int) -> None:
+        old = self._uvc_tasks.pop(slot, None)
+        if old is not None:
+            old.cancel()
+        self._uvc_tasks[slot] = asyncio.create_task(self._uvc_slot_loop(slot, device_index))
+
+    def _load_saved_slots(self) -> None:
+        """加载设置面板保存的机位摄像头映射（重启后保持用户选择）。"""
+        try:
+            if not self._store_path.is_file():
+                return
+            saved = json.loads(self._store_path.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                return
+            for slot, src in saved.items():
+                k = str(slot).strip().lower()
+                v = str(src).strip()
+                if not k or not v:
+                    continue
+                if v.isdigit() or v.lower() == "mock" or self._is_video_file_source(v):
+                    self.slot_mapping[k] = "mock" if v.lower() == "mock" else v
+        except Exception:
+            pass
+
+    def _save_slots(self) -> None:
+        try:
+            self._store_path.parent.mkdir(parents=True, exist_ok=True)
+            self._store_path.write_text(
+                json.dumps(self.slot_mapping, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def get_slots_status(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for slot, src in self.slot_mapping.items():
+            src_s = str(src)
+            if src_s.isdigit():
+                mode = "uvc"
+            elif self._is_video_file_source(src_s):
+                mode = "video"
+            else:
+                mode = "mock"
+            out[slot] = {
+                "source": src_s,
+                "mode": mode,
+                "live": slot in self._live_uvc_slots,
+            }
+        return out
+
+    @staticmethod
+    def _probe_devices_subprocess(exclude: set[int], max_devices: int = 6) -> list[dict[str, Any]]:
+        """在独立子进程中探测摄像头索引，避免个别驱动在 OpenCV 打开设备时崩溃拖垮主服务。"""
+        script = r"""
+import json, os, sys
+exclude = set(json.loads(sys.argv[1]))
+max_dev = int(sys.argv[2])
+try:
+    import cv2
+except Exception:
+    sys.exit(0)
+backend = getattr(cv2, "CAP_DSHOW", None) if os.name == "nt" else None
+for idx in range(max_dev):
+    if idx in exclude:
+        continue
+    cap = None
+    rec = {"index": str(idx), "label": f"\u6444\u50cf\u5934 #{idx}", "available": False, "in_use": False, "resolution": ""}
+    try:
+        cap = cv2.VideoCapture(idx, backend) if backend is not None else cv2.VideoCapture(idx)
+        if cap is not None and cap.isOpened():
+            rec["available"] = True
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                rec["resolution"] = f"{frame.shape[1]}\u00d7{frame.shape[0]}"
+    except Exception:
+        pass
+    finally:
+        try:
+            if cap is not None:
+                cap.release()
+        except Exception:
+            pass
+    print(json.dumps(rec, ensure_ascii=False), flush=True)
+"""
+        kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-c", script, json.dumps(sorted(exclude)), str(max_devices)],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                check=False,
+                **kwargs,
+            )
+        except Exception:
+            return []
+        out: list[dict[str, Any]] = []
+        for line in (proc.stdout or "").splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    pass
+        return out
+
+    def _probe_camera_devices_sync(self, max_devices: int = 6) -> list[dict[str, Any]]:
+        """探测主机直连的 UVC/内置摄像头索引（0..N），供设置面板选择机位摄像头。"""
+        configured_by_index: dict[int, str] = {}
+        for slot, src in self.slot_mapping.items():
+            s = str(src)
+            if s.isdigit():
+                configured_by_index[int(s)] = slot
+        probed = {
+            int(d["index"]): d
+            for d in self._probe_devices_subprocess(set(configured_by_index.keys()), max_devices)
+            if str(d.get("index", "")).isdigit()
+        }
+        results: list[dict[str, Any]] = []
+        for idx in range(max_devices):
+            in_use_slot = configured_by_index.get(idx)
+            if idx in probed:
+                info = dict(probed[idx])
+                info.setdefault("in_use", False)
+                results.append(info)
+            elif in_use_slot is not None:
+                live = in_use_slot in self._live_uvc_slots
+                results.append(
+                    {
+                        "index": str(idx),
+                        "label": f"摄像头 #{idx}（{'当前机位使用中' if live else '当前机位已配置'}）",
+                        "available": True,
+                        "in_use": live,
+                        "resolution": "",
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "index": str(idx),
+                        "label": f"摄像头 #{idx}",
+                        "available": False,
+                        "in_use": False,
+                        "resolution": "",
+                    }
+                )
+        return results
+
+    async def list_camera_devices(self, force_refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        if force_refresh or (not self._probe_cache_devices and self._probe_cache_mono <= 0.0) or (now - self._probe_cache_mono) > 15.0:
+            self._probe_cache_devices = await asyncio.to_thread(self._probe_camera_devices_sync)
+            self._probe_cache_mono = now
+        return {
+            "slots": self.get_slots_status(),
+            "devices": self._probe_cache_devices,
+            "live_uvc_slots": self.live_uvc_slots,
+        }
+
+    async def set_slot_source(self, slot: str, source: str) -> dict[str, Any]:
+        """在设置面板切换某机位的物理摄像头索引 / 仿真画面 / 视频文件源，立即热生效并持久化。"""
+        slot_k = (slot or "").strip().lower()
+        if not slot_k:
+            return {"ok": False, "error": "missing_slot"}
+        source_s = (source or "").strip()
+        if not source_s:
+            return {"ok": False, "error": "missing_source"}
+        if source_s.lower() == "mock":
+            source_s = "mock"
+        elif source_s.isdigit():
+            pass
+        elif self._is_video_file_source(source_s):
+            pass
+        else:
+            return {"ok": False, "error": "invalid_source"}
+
+        if source_s.isdigit():
+            in_use_other = any(
+                str(v) == source_s and k != slot_k for k, v in self.slot_mapping.items()
+            )
+            if in_use_other:
+                return {"ok": False, "error": "device_already_assigned"}
+
+        old_task = self._uvc_tasks.pop(slot_k, None)
+        if old_task is not None:
+            old_task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(old_task), timeout=1.5)
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        await self.unmount_video_source(slot_k)
+        self.slot_mapping[slot_k] = source_s
+        self._latest_frames.pop(slot_k, None)
+
+        if source_s.isdigit():
+            if self.run_mode == "real" or self.enable_hybrid_uvc:
+                self._launch_uvc_slot(slot_k, int(source_s))
+        elif self._is_video_file_source(source_s):
+            res = await self.mount_video_source(
+                slot=slot_k, video_path=source_s, speed_multiplier=1.0, start_sec=0.0, loop=True
+            )
+            if not res.get("ok"):
+                return res
+
+        self._save_slots()
+        self._probe_cache_mono = 0.0
+        self._probe_cache_devices = []
+        return {
+            "ok": True,
+            "slot": slot_k,
+            "source": source_s,
+            **await self.list_camera_devices(),
+        }
 
     async def stop(self) -> None:
         self._running = False
         for t in self._tasks:
             t.cancel()
         self._tasks.clear()
+        for ut in self._uvc_tasks.values():
+            ut.cancel()
+        self._uvc_tasks.clear()
         for vt in self._video_tasks.values():
             vt.cancel()
         self._video_tasks.clear()
@@ -355,7 +585,12 @@ class CameraRigService:
         except Exception:
             self._live_uvc_slots.discard(slot)
         finally:
-            self._live_uvc_slots.discard(slot)
+            # 仅当本任务仍是该机位当前注册任务时才清实时标记，避免旧任务取消时误清新机位状态
+            try:
+                if self._uvc_tasks.get(slot) is None or self._uvc_tasks.get(slot) is asyncio.current_task():
+                    self._live_uvc_slots.discard(slot)
+            except Exception:
+                self._live_uvc_slots.discard(slot)
             if cap is not None:
                 try:
                     await asyncio.to_thread(cap.release)

@@ -179,6 +179,111 @@ async function resetVoiceprint() {
   } catch {}
 }
 
+// 拍摄摄像头设备选择（车机主机直连 UVC / 内置摄像头 → 机位槽位实时热切换并持久化）
+interface CameraSlotStatus {
+  source: string
+  mode: 'uvc' | 'video' | 'mock' | string
+  live: boolean
+}
+interface CameraDeviceItem {
+  index: string
+  label: string
+  available: boolean
+  in_use?: boolean
+  resolution?: string
+}
+
+const CAMERA_SLOT_OPTIONS = [
+  { id: 'front', label: '前挡主摄' },
+  { id: 'left', label: '左侧窗' },
+  { id: 'right', label: '右侧窗' },
+]
+const CAMERA_SLOT_LABELS: Record<string, string> = {
+  front: '前挡主摄',
+  left: '左侧窗',
+  right: '右侧窗',
+}
+const cameraSlots = ref<Record<string, CameraSlotStatus>>({})
+const cameraDevices = ref<CameraDeviceItem[]>([])
+const cameraSlotEditing = ref<string>('front')
+const cameraLoading = ref(false)
+const cameraSwitching = ref(false)
+const cameraNote = ref('')
+let cameraNoteTimer = 0
+
+function showCameraNote(msg: string, autoClearMs = 3600) {
+  cameraNote.value = msg
+  if (cameraNoteTimer) clearTimeout(cameraNoteTimer)
+  if (autoClearMs > 0) {
+    cameraNoteTimer = window.setTimeout(() => {
+      if (cameraNote.value === msg) cameraNote.value = ''
+    }, autoClearMs)
+  }
+}
+
+async function refreshCameraDevices(force = false) {
+  if (cameraLoading.value) return
+  cameraLoading.value = true
+  try {
+    const res = await fetch(`/api/camera/devices${force ? '?refresh=true' : ''}`)
+    if (res.ok) {
+      const data = await res.json()
+      cameraSlots.value = data.slots || {}
+      cameraDevices.value = data.devices || []
+    }
+  } catch {
+    /* 静默降级：保持上次列表 */
+  } finally {
+    cameraLoading.value = false
+  }
+}
+
+function currentCameraSource(slot: string): string {
+  return cameraSlots.value[slot]?.source || 'mock'
+}
+
+function cameraSourceLabel(slot: string): string {
+  const src = currentCameraSource(slot)
+  if (src === 'mock') return '仿真画面'
+  const dev = cameraDevices.value.find((d) => d.index === src)
+  return dev ? `${dev.label}${dev.resolution ? ` · ${dev.resolution}` : ''}` : `摄像头 #${src}`
+}
+
+async function selectCameraSource(slot: string, source: string) {
+  if (cameraSwitching.value) return
+  cameraSwitching.value = true
+  try {
+    const res = await fetch('/api/camera/select', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ slot, source }),
+    })
+    const data = await res.json()
+    if (data?.ok) {
+      cameraSlots.value = data.slots || cameraSlots.value
+      cameraDevices.value = data.devices || cameraDevices.value
+      const label = source === 'mock' ? '仿真画面' : cameraDevices.value.find((d) => d.index === source)?.label || `摄像头 #${source}`
+      showCameraNote(`${CAMERA_SLOT_LABELS[slot] || slot} 已切换为 ${label}`)
+    } else if (data?.error === 'device_already_assigned') {
+      showCameraNote('该摄像头已分配给其他机位，请先在该机位释放')
+    } else if (data?.error === 'invalid_source') {
+      showCameraNote('该摄像头当前不可用，请点刷新重新检测')
+    } else {
+      showCameraNote('切换失败，请确认摄像头已插稳')
+    }
+  } catch {
+    showCameraNote('网络异常，切换未生效')
+  } finally {
+    cameraSwitching.value = false
+  }
+}
+
+watch([activePopover, studioTab], ([pop, tab]) => {
+  if (pop === 'studio' && tab === 'audio') {
+    void refreshCameraDevices()
+  }
+})
+
 const customWakeInput = ref(
   (props.wakeword?.custom_keywords && props.wakeword.custom_keywords.join('，')) || '小爱同学，小豆同学',
 )
@@ -511,7 +616,7 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
             @click="studioTab = 'audio'"
           >
             <HudIcon name="mic" :size="14" />
-            <span>收音与唤醒</span>
+            <span>设备与唤醒</span>
           </button>
         </nav>
 
@@ -616,6 +721,76 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
                 {{ m.isWirelessOrExternal ? '[外接] ' : '[本机] ' }}{{ m.label }}
               </option>
             </select>
+          </div>
+
+          <div class="vp-box">
+            <div class="sec-head">
+              <span class="sec-label">拍摄摄像头设备</span>
+              <button class="ftab" :disabled="cameraLoading" @click="refreshCameraDevices(true)">
+                <HudIcon name="refresh" :size="11" />
+                <span>{{ cameraLoading ? '检测中…' : '刷新' }}</span>
+              </button>
+            </div>
+            <div class="camera-slot-pills">
+              <button
+                v-for="s in CAMERA_SLOT_OPTIONS"
+                :key="s.id"
+                type="button"
+                class="opt-pill"
+                :class="{ active: cameraSlotEditing === s.id }"
+                @click="cameraSlotEditing = s.id"
+              >
+                {{ s.label }}
+                <span v-if="cameraSlots[s.id]?.live" class="camera-live-dot"></span>
+              </button>
+            </div>
+            <select
+              class="mic-select"
+              :value="currentCameraSource(cameraSlotEditing)"
+              :disabled="cameraSwitching"
+              @change="selectCameraSource(cameraSlotEditing, ($event.target as HTMLSelectElement).value)"
+            >
+              <option value="mock">仿真画面（未接物理摄像头）</option>
+              <option
+                v-for="d in cameraDevices.filter((x) => x.available)"
+                :key="d.index"
+                :value="d.index"
+              >
+                {{ d.label }}{{ d.resolution ? ` · ${d.resolution}` : '' }}
+              </option>
+              <option
+                v-if="
+                  currentCameraSource(cameraSlotEditing) !== 'mock' &&
+                  !cameraDevices.some((d) => d.index === currentCameraSource(cameraSlotEditing) && d.available)
+                "
+                :value="currentCameraSource(cameraSlotEditing)"
+              >
+                当前配置：{{ cameraSourceLabel(cameraSlotEditing) }}
+              </option>
+            </select>
+            <div class="camera-status-row">
+              <span
+                v-for="s in CAMERA_SLOT_OPTIONS"
+                :key="s.id"
+                class="vp-badge"
+                :class="{ on: cameraSlots[s.id]?.live }"
+              >
+                {{ s.label }}：
+                {{
+                  cameraSlots[s.id]?.live
+                    ? '实时画面'
+                    : cameraSlots[s.id]?.mode === 'mock'
+                      ? '仿真'
+                      : cameraSlots[s.id]
+                        ? '等待画面'
+                        : '未加载'
+                }}
+              </span>
+            </div>
+            <span class="vp-desc">
+              选择车机主机直连的 USB / 内置摄像头（对应前挡、左侧窗、右侧窗机位），切换后立即生效并持久保存
+            </span>
+            <span v-if="cameraNote" class="vp-badge on">{{ cameraNote }}</span>
           </div>
 
           <div class="vp-box">
@@ -1325,6 +1500,32 @@ function runQuickPrompt(text: string, withPhoto = false, slots?: string[]) {
   padding: 0 10px;
   font-size: 12.5px;
   outline: none;
+}
+
+.camera-slot-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.camera-slot-pills .opt-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.camera-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.85);
+}
+
+.camera-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .vp-box {

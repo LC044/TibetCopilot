@@ -3,9 +3,17 @@
  * - 双通道极速锁星：启动瞬间先并发一次低延迟融合定位 (室内1秒秒出真实坐标)，同时挂载 enableHighAccuracy 硬件北斗/GPS 持续追踪；
  * - 驻车保活心跳：当车辆在红绿灯、垭口观景台或桌面静止不动时，每 15 秒保活上报一次最新有效坐标，防止 watchPosition 静止不回调导致回退仿真；
  * - 支持 URL `?autogps=1` 免触屏自动激活，以及 USB `adb reverse` (http://localhost:8018) / 局域网 HTTPS (:8443)；
+ * - 弱网/断连断点续传：上传失败的点位自动落 IndexedDB 持久化队列（带原始时间戳），网络恢复后按序补传；
  * - 严格遵守 AGENTS.md 零弹窗红线：权限提示或室内弱星仅在顶栏胶囊内温和指示。
  */
 import { onMounted, onUnmounted, ref } from 'vue'
+import {
+  countGpsFixes,
+  deleteGpsFixes,
+  enqueueGpsFix,
+  peekGpsFixes,
+  requestGpsQueuePersistence,
+} from './gpsOfflineQueue'
 
 interface LastFixPayload {
   lat: number
@@ -21,11 +29,16 @@ export function useTabletGps() {
   const tabletGpsNote = ref('')
   const lastAccuracyM = ref<number | null>(null)
 
+  const gpsQueuedCount = ref(0)
+
   let watchId: number | null = null
   let noteTimer = 0
   let keepaliveTimer = 0
   let lastPositionAt = 0
   let lastFix: LastFixPayload | null = null
+  let flushTimer = 0
+  let flushing = false
+  let onlineBound = false
 
   function setNote(msg: string, autoClearMs = 0) {
     tabletGpsNote.value = msg
@@ -37,22 +50,135 @@ export function useTabletGps() {
     }
   }
 
-  async function pushFix(payload: LastFixPayload, isKeepalive = false) {
+  async function postFixBody(body: Record<string, unknown>, timeoutMs = 4000): Promise<boolean> {
+    const ctrl = new AbortController()
+    const timer = window.setTimeout(() => ctrl.abort(), timeoutMs)
     try {
-      await fetch('/api/gps/push', {
+      const res = await fetch('/api/gps/push', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          lat: payload.lat,
-          lng: payload.lng,
-          alt: payload.alt,
-          // 静止保活心跳时车速归零
-          spd: isKeepalive ? 0 : payload.spd,
-          hdg: payload.hdg,
-          device: 'MatePad_MRR_W29',
-        }),
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
       })
-    } catch {}
+      return res.ok
+    } catch {
+      return false
+    } finally {
+      window.clearTimeout(timer)
+    }
+  }
+
+  function scheduleFlush(delayMs: number) {
+    if (flushTimer) return
+    flushTimer = window.setTimeout(() => {
+      flushTimer = 0
+      void flushQueue()
+    }, delayMs)
+  }
+
+  /** 按原始时间戳顺序补传 IndexedDB 离线队列；遇网络错误立即停止，保留剩余点等待下次重试 */
+  async function flushQueue() {
+    if (flushing) return
+    flushing = true
+    let sent = 0
+    try {
+      for (;;) {
+        const batch = await peekGpsFixes(50)
+        if (!batch.length) break
+        const okIds: number[] = []
+        let failed = false
+        for (const item of batch) {
+          const ok = await postFixBody({
+            lat: item.lat,
+            lng: item.lng,
+            alt: item.alt,
+            spd: item.spd,
+            hdg: item.hdg,
+            ts: item.ts,
+            device: item.device,
+          })
+          if (!ok) {
+            failed = true
+            break
+          }
+          if (typeof item.id === 'number') okIds.push(item.id)
+          sent++
+        }
+        if (okIds.length) await deleteGpsFixes(okIds)
+        gpsQueuedCount.value = await countGpsFixes()
+        if (failed) break
+      }
+      if (sent > 0) {
+        if (gpsQueuedCount.value === 0) {
+          setNote(`离线GPS已补传 ${sent} 点`, 3500)
+        } else {
+          setNote(`离线GPS已补传 ${sent} 点，剩 ${gpsQueuedCount.value} 点`, 3500)
+        }
+      }
+    } catch {
+      /* 静默降级 */
+    } finally {
+      flushing = false
+    }
+    const online = typeof navigator === 'undefined' || navigator.onLine !== false
+    if (gpsQueuedCount.value > 0 && online) {
+      scheduleFlush(8000)
+    }
+  }
+
+  /** 优先实时直传；失败（弱网/断连）则落 IndexedDB 持久化队列等待网络恢复后按原始时间戳补传 */
+  async function pushFix(payload: LastFixPayload, isKeepalive = false) {
+    const ts = Date.now()
+    const body = {
+      lat: payload.lat,
+      lng: payload.lng,
+      alt: payload.alt,
+      // 静止保活心跳时车速归零
+      spd: isKeepalive ? 0 : payload.spd,
+      hdg: payload.hdg,
+      ts,
+      device: 'MatePad_MRR_W29',
+    }
+    const ok = await postFixBody(body)
+    if (ok) {
+      if (gpsQueuedCount.value > 0) scheduleFlush(200)
+      return
+    }
+    try {
+      await enqueueGpsFix({
+        lat: payload.lat,
+        lng: payload.lng,
+        alt: payload.alt,
+        spd: isKeepalive ? 0 : payload.spd,
+        hdg: payload.hdg,
+        ts,
+        device: 'MatePad_MRR_W29',
+      })
+      gpsQueuedCount.value = await countGpsFixes()
+      setNote(`网络不佳：已离线缓存 ${gpsQueuedCount.value} 个GPS点，恢复后自动补传`, 3000)
+      // 即使浏览器 online 事件未触发（如仍连着无网热点），也定时重试探路
+      scheduleFlush(8000)
+    } catch {
+      /* 极端隐私模式且内存兜底失败：静默忽略 */
+    }
+  }
+
+  function onBrowserOnline() {
+    if (gpsQueuedCount.value > 0 || flushing) scheduleFlush(150)
+  }
+
+  function initQueueSync() {
+    void requestGpsQueuePersistence()
+    void countGpsFixes()
+      .then((n) => {
+        gpsQueuedCount.value = n
+        if (n > 0) scheduleFlush(300)
+      })
+      .catch(() => {})
+    if (typeof window !== 'undefined' && !onlineBound) {
+      onlineBound = true
+      window.addEventListener('online', onBrowserOnline)
+    }
   }
 
   function handlePosition(pos: GeolocationPosition, sourceTag: 'gnss' | 'fast') {
@@ -108,6 +234,7 @@ export function useTabletGps() {
 
     tabletGpsActive.value = true
     setNote('平板搜星定位中...')
+    initQueueSync()
 
     // 1) 室内/冷启动秒级初定位 (融合定位缓存)
     navigator.geolocation.getCurrentPosition(
@@ -170,6 +297,14 @@ export function useTabletGps() {
 
   onUnmounted(() => {
     if (noteTimer) clearTimeout(noteTimer)
+    if (flushTimer) {
+      clearTimeout(flushTimer)
+      flushTimer = 0
+    }
+    if (onlineBound && typeof window !== 'undefined') {
+      window.removeEventListener('online', onBrowserOnline)
+      onlineBound = false
+    }
     stopTabletGps()
   })
 
@@ -177,6 +312,7 @@ export function useTabletGps() {
     tabletGpsActive,
     tabletGpsNote,
     lastAccuracyM,
+    gpsQueuedCount,
     startTabletGps,
     toggleTabletGps,
   }

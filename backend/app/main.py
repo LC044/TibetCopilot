@@ -101,6 +101,11 @@ class CameraSnapRequest(BaseModel):
     slots: list[str] | None = None
 
 
+class CameraSelectRequest(BaseModel):
+    slot: str = "front"
+    source: str = "mock"
+
+
 class VoicePresetRequest(BaseModel):
     preset: str | None = None
     avatar_id: str | None = None
@@ -2064,17 +2069,117 @@ class CopilotOrchestrator:
             self.copilot_status = "idle"
             await self.broadcast({"type": "status", "copilot_status": "idle", "debug_note": str(exc)})
 
+    def backfill_phone_gps(
+        self,
+        lat: float,
+        lng: float,
+        recorded_ts_sec: float,
+        altitude_m: float | None = None,
+        speed_kmh: float | None = None,
+        heading_deg: float | None = None,
+        satellites: int | None = None,
+        fallback_altitude_m: float | None = None,
+    ) -> dict[str, Any]:
+        """
+        弱网断流后浏览器 IndexedDB 队列补传的历史 GPS 点：
+        - 不扰动当前 HUD 实时位置与仿真态，直接按原始时间戳写入黑匣子 `telemetry_logs`；
+        - 与同时间附近 (±2s, ~11m) 已落库点自动去重，防止网络抖动重试重复入库。
+        """
+        from datetime import datetime as _dt
+
+        from .memory import connect_memory_db
+
+        alt = altitude_m if (altitude_m is not None and altitude_m > 50.0) else fallback_altitude_m
+        alt_val = round(float(alt), 1) if (alt is not None and alt > 0) else 0.0
+        rec_at = _dt.fromtimestamp(recorded_ts_sec).strftime("%Y-%m-%d %H:%M:%S")
+        tier = getattr(self.fast_brain, "network_tier", "L1") or "L1"
+        with connect_memory_db(settings.db_path) as conn:
+            dup = conn.execute(
+                """
+                SELECT id FROM telemetry_logs
+                WHERE trip_id = ?
+                  AND ABS(strftime('%s', recorded_at) - strftime('%s', ?)) <= 2
+                  AND ABS(lat - ?) < 1e-4 AND ABS(lng - ?) < 1e-4
+                LIMIT 1
+                """,
+                (self.active_trip_id, rec_at, float(lat), float(lng)),
+            ).fetchone()
+            if dup:
+                return {
+                    "ok": True,
+                    "gps_source": "phone_push_replay",
+                    "backfilled": True,
+                    "deduped": True,
+                    "recorded_at": rec_at,
+                }
+            conn.execute(
+                """
+                INSERT INTO telemetry_logs (
+                    recorded_at, trip_id, lat, lng, altitude_m, speed_kmh,
+                    heading_deg, satellites, network_tier, is_simulated
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    rec_at,
+                    self.active_trip_id,
+                    round(float(lat), 6),
+                    round(float(lng), 6),
+                    alt_val,
+                    round(float(speed_kmh), 1) if speed_kmh is not None else None,
+                    round(float(heading_deg), 1) if heading_deg is not None else None,
+                    int(satellites) if satellites is not None else None,
+                    tier,
+                ),
+            )
+            conn.commit()
+        return {
+            "ok": True,
+            "gps_source": "phone_push_replay",
+            "backfilled": True,
+            "deduped": False,
+            "recorded_at": rec_at,
+        }
+
 
 orchestrator = CopilotOrchestrator()
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    _install_asyncio_exception_filter()
     await orchestrator.startup()
     try:
         yield
     finally:
         await orchestrator.shutdown()
+
+
+def _install_asyncio_exception_filter() -> None:
+    """过滤 Windows ProactorEventLoop 对端关闭 keep-alive 连接时抛出的良性 ConnectionResetError 噪音。
+    （asyncio _call_connection_lost 中 sock.shutdown 遇到 WinError 10054，不影响任何请求本身）
+    """
+    import logging as _logging
+
+    for noisy in ("httpx", "httpcore"):
+        _logging.getLogger(noisy).setLevel(_logging.WARNING)
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    prev_handler = loop.get_exception_handler()
+
+    def _filtered(loop_obj: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        exc = context.get("exception")
+        msg = str(context.get("message") or "")
+        if isinstance(exc, ConnectionResetError) and "_call_connection_lost" in msg:
+            return
+        if prev_handler is not None:
+            prev_handler(loop_obj, context)
+        else:
+            loop_obj.default_exception_handler(context)
+
+    loop.set_exception_handler(_filtered)
 
 
 app = FastAPI(title="TibetCopilot Agent 2.0 Edge Host", version="2.0.0", lifespan=lifespan)
@@ -2439,6 +2544,30 @@ async def push_phone_gps(request: Request):
         rctx = orchestrator.roadbook.get_route_context(lat, lng, 0.0)
         fallback_alt = float(rctx.get("estimated_altitude_m") or 0.0)
 
+    # 弱网断点续传：浏览器 IndexedDB 队列补传的带时间戳历史点位（超过 15s 视为离线回放）
+    ts_raw = merged.get("ts") if "ts" in merged else merged.get("timestamp")
+    if ts_raw is None:
+        ts_raw = merged.get("time")
+    ts_sec = _to_opt_float(ts_raw)
+    if ts_sec is not None:
+        # 兼容毫秒时间戳 (13 位) 与秒级时间戳 (10 位)
+        if ts_sec > 1e11:
+            ts_sec /= 1000.0
+        now_sec = time.time()
+        if ts_sec < 1577836800.0 or ts_sec > now_sec + 300.0:
+            ts_sec = None
+    if ts_sec is not None and (time.time() - ts_sec) > 15.0:
+        return orchestrator.backfill_phone_gps(
+            lat=lat,
+            lng=lng,
+            recorded_ts_sec=ts_sec,
+            altitude_m=alt,
+            speed_kmh=speed_kmh,
+            heading_deg=hdg,
+            satellites=sat,
+            fallback_altitude_m=fallback_alt,
+        )
+
     res = orchestrator.gps.ingest_phone_gps(
         lat=lat,
         lng=lng,
@@ -2473,6 +2602,22 @@ async def post_chat(req: ChatRequest) -> dict[str, Any]:
 async def post_interrupt() -> dict[str, Any]:
     trunc = await orchestrator.interrupt_speaking()
     return {"interrupted": True, "turn_alignment": trunc}
+
+
+@app.get("/api/camera/devices")
+async def get_camera_devices(refresh: bool = False) -> dict[str, Any]:
+    """列出主机直连摄像头设备与各机位当前配置，供设置面板选择摄像头。"""
+    res = await orchestrator.camera_rig.list_camera_devices(force_refresh=refresh)
+    return {"ok": True, **res}
+
+
+@app.post("/api/camera/select")
+async def post_camera_select(req: CameraSelectRequest) -> dict[str, Any]:
+    """设置面板切换某机位摄像头（物理索引 / 仿真画面 / 视频文件），热生效并持久化。"""
+    res = await orchestrator.camera_rig.set_slot_source(req.slot, req.source)
+    hud_state = orchestrator.build_hud_state()
+    await orchestrator.broadcast(hud_state)
+    return {**res, "preflight": hud_state.get("preflight")}
 
 
 @app.post("/api/camera/snap")
