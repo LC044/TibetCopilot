@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from ..memory.schema_v2 import connect_memory_db
+from ..memory.trip_state import connect_memory_db
 from .china_geo_catalog import UNIVERSAL_SAFETY_KB, point_to_polyline_min_dist_km
 from .daylight_planner import evaluate_daylight_and_pass_window
 
@@ -118,66 +118,6 @@ class RoadbookRepository:
 
     def _connect(self) -> sqlite3.Connection:
         return connect_memory_db(self.db_path)
-
-    def sync_g318_winter_seed_if_outdated(self, root_dir: Path) -> bool:
-        """若本地已有旧版 42 节点 g318_roadbook.db（缺少如美镇 2640m 救急住宿点等），幂等热升级至 48 节点精修冬季版且保留已打卡状态。"""
-        try:
-            with self._connect() as conn:
-                tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                if "milestones" not in tables:
-                    return False
-                has_rumei = conn.execute(
-                    "SELECT 1 FROM milestones WHERE name LIKE '如美镇%' LIMIT 1"
-                ).fetchone()
-                rongxu_ok = conn.execute(
-                    "SELECT 1 FROM milestones WHERE name LIKE '荣许兵站%' AND category = 'viewpoint' LIMIT 1"
-                ).fetchone()
-                if has_rumei and rongxu_ok:
-                    return False
-                visited_names = {
-                    str(r["name"]): str(r["visited_at"])
-                    for r in conn.execute("SELECT name, visited_at FROM milestones WHERE visited_at IS NOT NULL").fetchall()
-                }
-            import sys
-
-            scripts_dir = str(root_dir / "scripts")
-            if scripts_dir not in sys.path:
-                sys.path.insert(0, scripts_dir)
-            from build_g318_roadbook import MILESTONES, SAFETY_KB, SERVICES  # type: ignore
-
-            with self._connect() as conn:
-                conn.execute("DELETE FROM milestones")
-                conn.executemany(
-                    """
-                    INSERT INTO milestones (
-                        route_order, name, category, section_name, lat, lng, altitude_m,
-                        dist_from_xian_km, dist_to_lhasa_km, winter_ice_risk,
-                        driving_tips, cultural_story, photo_spot_hint, geofence_radius_km
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    MILESTONES,
-                )
-                for v_nm, v_ts in visited_names.items():
-                    conn.execute("UPDATE milestones SET visited_at = ? WHERE name = ?", (v_ts, v_nm))
-                conn.execute("DELETE FROM services")
-                conn.executemany(
-                    """
-                    INSERT INTO services (
-                        name, service_type, town_name, lat, lng, altitude_m,
-                        fuel_grades, winter_note, emergency_phone
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    SERVICES,
-                )
-                conn.execute("DELETE FROM winter_safety_kb")
-                conn.executemany(
-                    "INSERT INTO winter_safety_kb (topic, keywords, content) VALUES (?, ?, ?)",
-                    SAFETY_KB,
-                )
-                conn.commit()
-            return True
-        except Exception:
-            return False
 
     def get_route_context(
         self,

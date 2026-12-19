@@ -7,7 +7,7 @@ import pytest
 
 
 def pytest_configure(config):
-    from app.config import ROOT_DIR, Settings, settings
+    from app.config import Settings, settings
 
     sandbox = TemporaryDirectory(prefix="tibet-mock-", ignore_cleanup_errors=True)
     config.add_cleanup(sandbox.cleanup)
@@ -16,11 +16,10 @@ def pytest_configure(config):
     trips.mkdir()
     patch = pytest.MonkeyPatch()
     config.add_cleanup(patch.undo)
-    patch.setattr(Settings, "db_path", property(lambda self: root / "g318_roadbook.db"))
+    patch.setattr(Settings, "db_path", property(lambda self: root / "roadtrip.db"))
     patch.setattr(Settings, "trips_dir", property(lambda self: trips))
     patch.setattr(settings, "run_mode", "mock_g318")
     patch.setattr(settings, "trip_id", "202701_xian_lhasa_g318")
-    patch.syspath_prepend(str(ROOT_DIR / "scripts"))
-    from build_g318_roadbook import build_database
+    from app.database import migrate_database
 
-    build_database(settings.db_path)
+    migrate_database(settings.db_path)

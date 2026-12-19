@@ -50,13 +50,14 @@ from .brain.playback import Playback
 from .brain.parking import ParkingStateManager
 from .brain.cockpit_tools import AVATAR_CATALOG, PERSONALITY_CATALOG
 from .config import ROOT_DIR, settings
+from .database import migrate_database
 from .mcp_g318 import create_g318_mcp_server
 from .memory import (
     CapsuleService,
     MemoryRecallEngine,
     TimelineService,
     WorkingMemory,
-    ensure_agent_v2_schema,
+    ensure_trip,
     get_or_set_trip_day,
 )
 from .roadbook import (
@@ -237,18 +238,11 @@ class TimelapseSynthesizeRequest(BaseModel):
 
 class CopilotOrchestrator:
     def __init__(self) -> None:
-        if not settings.db_path.exists():
-            import sys
-
-            sys.path.insert(0, str(ROOT_DIR / "scripts"))
-            from build_g318_roadbook import build_database  # type: ignore
-
-            build_database(settings.db_path)
-
+        migrate_database(settings.db_path)
         self.trip_manager = TripManager(settings.db_path, settings.trips_dir, amap_key=settings.amap_web_key)
         self.archiver = BlackboxArchiver(settings.db_path, settings.trips_dir)
         self.active_trip_id = self.trip_manager.get_active_trip_id(settings.trip_id)
-        initial_day = ensure_agent_v2_schema(settings.db_path, self.active_trip_id)
+        initial_day = ensure_trip(settings.db_path, self.active_trip_id)
         self._cached_trip_profile = self.trip_manager.get_trip_profile(self.active_trip_id)
 
         self.roadbook = RoadbookRepository(
@@ -256,7 +250,6 @@ class CopilotOrchestrator:
             amap_key=settings.amap_web_key,
             active_trip_id=self.active_trip_id,
         )
-        self.roadbook.sync_g318_winter_seed_if_outdated(ROOT_DIR)
         self.roadbook.sync_trip_mode(
             self._cached_trip_profile["trip_id"],
             self._cached_trip_profile["route_mode"],
@@ -528,15 +521,6 @@ class CopilotOrchestrator:
         if self._started:
             return
         self._started = True
-        if not settings.db_path.exists():
-            import sys
-
-            sys.path.insert(0, str(ROOT_DIR / "scripts"))
-            from build_g318_roadbook import build_database  # type: ignore
-
-            build_database(settings.db_path)
-        ensure_agent_v2_schema(settings.db_path, self.active_trip_id)
-
         await self.gps.start()
         await self.camera_rig.start()
         await self.fast_brain.start_network_probe(self.gps.get_network_hint)

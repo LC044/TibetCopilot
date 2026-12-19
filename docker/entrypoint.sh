@@ -10,17 +10,6 @@ AUTO_DOWNLOAD_OFFLINE_MODELS="${AUTO_DOWNLOAD_OFFLINE_MODELS:-false}"
 
 mkdir -p "${DATA_DIR}/certs" "${DATA_DIR}/models" "${DATA_DIR}/trips"
 
-# 当宿主机通过 Volume 挂载空 /app/data 目录时，自动补齐 schema.sql 种子文件
-if [ -f "${ROOT_DIR}/seed/schema.sql" ]; then
-    cp -f "${ROOT_DIR}/seed/schema.sql" "${DATA_DIR}/schema.sql"
-fi
-
-# 首次启动自动初始化 G5 + G318 离线路书数据库
-if [ ! -f "${DATA_DIR}/g318_roadbook.db" ]; then
-    echo "[TibetCopilot] 初始化 G5 + G318 离线路书与多旅程数据库..."
-    /app/backend/.venv/bin/python "${ROOT_DIR}/scripts/build_g318_roadbook.py"
-fi
-
 # 可选：启动时自动拉取 sherpa-onnx 全套离线语音模型
 if [ "${AUTO_DOWNLOAD_OFFLINE_MODELS}" = "true" ]; then
     bash "${ROOT_DIR}/scripts/setup_local_models.sh" || echo "[提示] 离线模型自动下载部分失败，继续以在线/混合模式启动"

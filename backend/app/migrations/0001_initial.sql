@@ -1,18 +1,52 @@
-"""
-Agent 2.0 四层跨天时空记忆数据库自动升级与连接底座。
-对既有 data/g318_roadbook.db 执行幂等增量建表，100% 保留原有 200+ G318 里程碑与补给数据。
-"""
+-- G318 沿途里程碑、垭口、城镇与观景台表 (西安 -> 成都 -> G318 -> 拉萨)
+CREATE TABLE milestones (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    route_order INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,                    -- city | town | pass (垭口) | viewpoint | bridge | tunnel
+    section_name TEXT NOT NULL,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    altitude_m INTEGER NOT NULL,
+    dist_from_xian_km REAL,
+    dist_to_lhasa_km REAL,
+    winter_ice_risk TEXT DEFAULT 'low',        -- low | medium | high | extreme
+    driving_tips TEXT,
+    cultural_story TEXT,
+    photo_spot_hint TEXT,
+    geofence_radius_km REAL DEFAULT 3.0,
+    visited_at TEXT
+);
 
-from __future__ import annotations
+CREATE INDEX idx_milestones_order ON milestones(route_order);
+CREATE INDEX idx_milestones_coords ON milestones(lat, lng);
 
-import sqlite3
-from pathlib import Path
+-- 2. 沿途关键补给与应急服务点表
+CREATE TABLE services (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    service_type TEXT NOT NULL,                -- gas_92 | hospital | oxygen_hotel | repair | checkpoint
+    town_name TEXT,
+    lat REAL NOT NULL,
+    lng REAL NOT NULL,
+    altitude_m INTEGER,
+    fuel_grades TEXT,
+    winter_note TEXT,
+    emergency_phone TEXT
+);
 
-AGENT_V2_DDL = """
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
+CREATE INDEX idx_services_type ON services(service_type);
+CREATE INDEX idx_services_coords ON services(lat, lng);
 
-CREATE TABLE IF NOT EXISTS telemetry_logs (
+-- 3. 冬季高原驾驶与高反安全离线知识库
+CREATE TABLE winter_safety_kb (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic TEXT NOT NULL,
+    keywords TEXT NOT NULL,
+    content TEXT NOT NULL
+);
+
+CREATE TABLE telemetry_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     recorded_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
     trip_id TEXT NOT NULL DEFAULT '202701_xian_lhasa_g318',
@@ -26,9 +60,9 @@ CREATE TABLE IF NOT EXISTS telemetry_logs (
     is_simulated INTEGER NOT NULL DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_telemetry_trip_time ON telemetry_logs(trip_id, recorded_at);
+CREATE INDEX idx_telemetry_trip_time ON telemetry_logs(trip_id, recorded_at);
 
-CREATE TABLE IF NOT EXISTS trip_memories (
+CREATE TABLE trip_memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
     memory_type TEXT NOT NULL,
@@ -41,7 +75,7 @@ CREATE TABLE IF NOT EXISTS trip_memories (
     user_utterance TEXT
 );
 
-CREATE TABLE IF NOT EXISTS trip_meta (
+CREATE TABLE trip_meta (
     trip_id TEXT PRIMARY KEY,
     current_day INTEGER NOT NULL DEFAULT 1,
     started_date TEXT NOT NULL DEFAULT (date('now', 'localtime')),
@@ -70,7 +104,7 @@ CREATE TABLE IF NOT EXISTS trip_meta (
     updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
-CREATE TABLE IF NOT EXISTS route_geometries (
+CREATE TABLE route_geometries (
     trip_id TEXT PRIMARY KEY,
     waypoint_hash TEXT NOT NULL DEFAULT '',
     polyline_json TEXT NOT NULL DEFAULT '[]',
@@ -80,7 +114,7 @@ CREATE TABLE IF NOT EXISTS route_geometries (
     updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
-CREATE TABLE IF NOT EXISTS trip_expenses (
+CREATE TABLE trip_expenses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL,
     trip_day INTEGER NOT NULL DEFAULT 1,
@@ -95,9 +129,9 @@ CREATE TABLE IF NOT EXISTS trip_expenses (
     remaining_range_km REAL DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_expenses_trip_day ON trip_expenses(trip_id, trip_day, id);
+CREATE INDEX idx_expenses_trip_day ON trip_expenses(trip_id, trip_day, id);
 
-CREATE TABLE IF NOT EXISTS timelapse_videos (
+CREATE TABLE timelapse_videos (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL,
     trip_day INTEGER NOT NULL DEFAULT 0,
@@ -111,9 +145,9 @@ CREATE TABLE IF NOT EXISTS timelapse_videos (
     encoder TEXT NOT NULL DEFAULT 'ffmpeg_h264'
 );
 
-CREATE INDEX IF NOT EXISTS idx_tl_videos_trip ON timelapse_videos(trip_id, id);
+CREATE INDEX idx_tl_videos_trip ON timelapse_videos(trip_id, id);
 
-CREATE TABLE IF NOT EXISTS custom_milestones (
+CREATE TABLE custom_milestones (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL,
     route_order INTEGER NOT NULL,
@@ -132,9 +166,9 @@ CREATE TABLE IF NOT EXISTS custom_milestones (
     visited_at TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_custom_ms_trip ON custom_milestones(trip_id, route_order);
+CREATE INDEX idx_custom_ms_trip ON custom_milestones(trip_id, route_order);
 
-CREATE TABLE IF NOT EXISTS timelapse_frames (
+CREATE TABLE timelapse_frames (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL,
     trip_day INTEGER NOT NULL DEFAULT 1,
@@ -151,9 +185,9 @@ CREATE TABLE IF NOT EXISTS timelapse_frames (
     is_simulated INTEGER DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_timelapse_trip_time ON timelapse_frames(trip_id, trip_day, captured_at);
+CREATE INDEX idx_timelapse_trip_time ON timelapse_frames(trip_id, trip_day, captured_at);
 
-CREATE TABLE IF NOT EXISTS companion_notes (
+CREATE TABLE companion_notes (
     id INTEGER PRIMARY KEY,
     trip_id TEXT NOT NULL,
     day INTEGER NOT NULL,
@@ -163,7 +197,7 @@ CREATE TABLE IF NOT EXISTS companion_notes (
     UNIQUE(trip_id, day, kind, tag)
 );
 
-CREATE TABLE IF NOT EXISTS timeline_events (
+CREATE TABLE timeline_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL,
     trip_day INTEGER NOT NULL DEFAULT 1,
@@ -184,9 +218,9 @@ CREATE TABLE IF NOT EXISTS timeline_events (
     starred INTEGER DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_timeline_trip_day ON timeline_events(trip_id, trip_day, id);
+CREATE INDEX idx_timeline_trip_day ON timeline_events(trip_id, trip_day, id);
 
-CREATE TABLE IF NOT EXISTS event_triggers (
+CREATE TABLE event_triggers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
@@ -205,9 +239,9 @@ CREATE TABLE IF NOT EXISTS event_triggers (
     fired_at TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_triggers_trip_status ON event_triggers(trip_id, status);
+CREATE INDEX idx_triggers_trip_status ON event_triggers(trip_id, status);
 
-CREATE TABLE IF NOT EXISTS memory_capsules (
+CREATE TABLE memory_capsules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL DEFAULT '202701_xian_lhasa_g318',
     trip_day INTEGER NOT NULL DEFAULT 1,
@@ -227,10 +261,10 @@ CREATE TABLE IF NOT EXISTS memory_capsules (
     importance INTEGER DEFAULT 3
 );
 
-CREATE INDEX IF NOT EXISTS idx_capsules_day ON memory_capsules(trip_id, trip_day);
-CREATE INDEX IF NOT EXISTS idx_capsules_mode ON memory_capsules(source_mode, importance);
+CREATE INDEX idx_capsules_day ON memory_capsules(trip_id, trip_day);
+CREATE INDEX idx_capsules_mode ON memory_capsules(source_mode, importance);
 
-CREATE TABLE IF NOT EXISTS capsule_media (
+CREATE TABLE capsule_media (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     capsule_id INTEGER NOT NULL REFERENCES memory_capsules(id) ON DELETE CASCADE,
     camera_slot TEXT NOT NULL,
@@ -240,9 +274,9 @@ CREATE TABLE IF NOT EXISTS capsule_media (
     vlm_summary TEXT DEFAULT ''
 );
 
-CREATE INDEX IF NOT EXISTS idx_capsule_media_cid ON capsule_media(capsule_id);
+CREATE INDEX idx_capsule_media_cid ON capsule_media(capsule_id);
 
-CREATE TABLE IF NOT EXISTS daily_chronicles (
+CREATE TABLE daily_chronicles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL DEFAULT '202701_xian_lhasa_g318',
     trip_day INTEGER NOT NULL,
@@ -256,7 +290,7 @@ CREATE TABLE IF NOT EXISTS daily_chronicles (
     UNIQUE(trip_id, trip_day)
 );
 
-CREATE TABLE IF NOT EXISTS companion_memories (
+CREATE TABLE companion_memories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL DEFAULT '202701_xian_lhasa_g318',
     category TEXT NOT NULL,
@@ -267,7 +301,7 @@ CREATE TABLE IF NOT EXISTS companion_memories (
     confidence REAL DEFAULT 0.85
 );
 
-CREATE TABLE IF NOT EXISTS dialogue_turns (
+CREATE TABLE dialogue_turns (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     turn_uid TEXT NOT NULL UNIQUE,
     trip_id TEXT NOT NULL DEFAULT '202701_xian_lhasa_g318',
@@ -280,9 +314,9 @@ CREATE TABLE IF NOT EXISTS dialogue_turns (
     consolidated INTEGER DEFAULT 0
 );
 
-CREATE INDEX IF NOT EXISTS idx_turns_unconsolidated ON dialogue_turns(trip_id, consolidated);
+CREATE INDEX idx_turns_unconsolidated ON dialogue_turns(trip_id, consolidated);
 
-CREATE TABLE IF NOT EXISTS prefetch_cache (
+CREATE TABLE prefetch_cache (
     cache_key TEXT PRIMARY KEY,
     target_name TEXT NOT NULL,
     payload_text TEXT NOT NULL,
@@ -290,7 +324,7 @@ CREATE TABLE IF NOT EXISTS prefetch_cache (
     expires_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS trip_corridor_pois (
+CREATE TABLE trip_corridor_pois (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trip_id TEXT NOT NULL,
     service_type TEXT NOT NULL,
@@ -305,105 +339,4 @@ CREATE TABLE IF NOT EXISTS trip_corridor_pois (
     fetched_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
 );
 
-CREATE INDEX IF NOT EXISTS idx_corridor_pois_trip ON trip_corridor_pois(trip_id, service_type);
-"""
-
-
-def connect_memory_db(db_path: Path | str) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path, timeout=15.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 8000;")
-    if str(db_path) != ":memory:":
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA synchronous = NORMAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
-
-
-_TRIP_META_MIGRATIONS: list[tuple[str, str]] = [
-    ("last_rollover_date", "TEXT NOT NULL DEFAULT ''"),
-    ("auto_day_rollover", "INTEGER NOT NULL DEFAULT 1"),
-    ("trip_title", "TEXT DEFAULT '西安自驾川藏南线 G318 至拉萨'"),
-    ("origin_name", "TEXT DEFAULT '西安'"),
-    ("destination_name", "TEXT DEFAULT '拉萨'"),
-    ("route_mode", "TEXT DEFAULT 'preset_g318'"),
-    ("route_summary", "TEXT DEFAULT '从西安出发经秦岭、汉中、成都，沿川藏南线G318经康定、理塘、林芝抵达拉萨'"),
-    ("custom_persona_prompt", "TEXT DEFAULT ''"),
-    ("custom_guide_doc", "TEXT DEFAULT ''"),
-    ("proactivity_level", "TEXT DEFAULT 'standard_buddy'"),
-    ("archive_dir", "TEXT DEFAULT ''"),
-    ("timelapse_interval_sec", "INTEGER DEFAULT 20"),
-    ("gps_dense_interval_sec", "REAL DEFAULT 2.5"),
-    ("enable_vision_scout", "INTEGER DEFAULT 1"),
-    ("estimated_range_km", "REAL DEFAULT 0"),
-    ("range_anchor_driven_km", "REAL DEFAULT 0"),
-    ("range_anchor_elevation_gain_m", "REAL DEFAULT 0"),
-    ("fuel_tank_full_range_km", "REAL DEFAULT 600"),
-    ("timelapse_min_free_gb", "REAL DEFAULT 2.0"),
-    ("timelapse_skip_dark", "INTEGER DEFAULT 1"),
-    ("timelapse_camera_mode", "TEXT DEFAULT 'front'"),
-]
-
-_TELEMETRY_MIGRATIONS: list[tuple[str, str]] = [
-    ("trip_id", "TEXT NOT NULL DEFAULT '202701_xian_lhasa_g318'"),
-    ("is_simulated", "INTEGER NOT NULL DEFAULT 0"),
-]
-
-
-def ensure_agent_v2_schema(db_path: Path, trip_id: str = "202701_xian_lhasa_g318") -> int:
-    """幂等升级 SQLite 表结构并返回当前 trip_day。"""
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with connect_memory_db(db_path) as conn:
-        # 先检查旧表 telemetry_logs 缺列迁移（防止 CREATE INDEX 引用新列时报错）
-        tel_tables = {
-            r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
-        }
-        if "telemetry_logs" in tel_tables:
-            tel_cols = {r["name"] for r in conn.execute("PRAGMA table_info(telemetry_logs)").fetchall()}
-            for col_name, col_ddl in _TELEMETRY_MIGRATIONS:
-                if col_name not in tel_cols:
-                    conn.execute(f"ALTER TABLE telemetry_logs ADD COLUMN {col_name} {col_ddl}")
-            conn.commit()
-
-        conn.executescript(AGENT_V2_DDL)
-        existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(trip_meta)").fetchall()}
-        for col_name, col_ddl in _TRIP_META_MIGRATIONS:
-            if col_name not in existing_cols:
-                conn.execute(f"ALTER TABLE trip_meta ADD COLUMN {col_name} {col_ddl}")
-        conn.commit()
-
-        row = conn.execute("SELECT current_day, last_rollover_date, started_date FROM trip_meta WHERE trip_id = ?", (trip_id,)).fetchone()
-        if row is None:
-            conn.execute(
-                "INSERT INTO trip_meta (trip_id, current_day, last_rollover_date) VALUES (?, 1, date('now', 'localtime'))",
-                (trip_id,),
-            )
-            conn.commit()
-            return 1
-        if not row["last_rollover_date"]:
-            conn.execute(
-                "UPDATE trip_meta SET last_rollover_date = date('now', 'localtime') WHERE trip_id = ?",
-                (trip_id,),
-            )
-            conn.commit()
-        return int(row["current_day"])
-
-
-def get_or_set_trip_day(db_path: Path, trip_id: str, new_day: int | None = None) -> int:
-    with connect_memory_db(db_path) as conn:
-        if new_day is not None:
-            day_val = max(1, min(30, int(new_day)))
-            conn.execute(
-                """
-                INSERT INTO trip_meta (trip_id, current_day, updated_at)
-                VALUES (?, ?, datetime('now', 'localtime'))
-                ON CONFLICT(trip_id) DO UPDATE SET
-                    current_day = excluded.current_day,
-                    updated_at = datetime('now', 'localtime')
-                """,
-                (trip_id, day_val),
-            )
-            conn.commit()
-            return day_val
-        row = conn.execute("SELECT current_day FROM trip_meta WHERE trip_id = ?", (trip_id,)).fetchone()
-        return int(row["current_day"]) if row else 1
+CREATE INDEX idx_corridor_pois_trip ON trip_corridor_pois(trip_id, service_type);

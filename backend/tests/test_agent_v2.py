@@ -25,7 +25,7 @@ from app.memory import (
     CapsuleService,
     MemoryRecallEngine,
     WorkingMemory,
-    ensure_agent_v2_schema,
+    ensure_trip,
 )
 from app.roadbook import RoadbookRepository
 from app.sensors import CameraRigService, resolve_requested_camera_slots
@@ -36,7 +36,7 @@ async def test_onset_latch_multiview_and_verbatim_journal_merge(tmp_path: Path) 
     """验收项 2：t=0ms 开口瞬间锁帧 + 语义选左窗机位 + 原味碎碎念 + 35秒内补充合并 + Markdown 手账导出。"""
     db_file = tmp_path / "test_mem.db"
     trip_id = "test_g318_trip"
-    ensure_agent_v2_schema(db_file, trip_id)
+    ensure_trip(db_file, trip_id)
 
     rig = CameraRigService(
         trips_dir=tmp_path / "trips",
@@ -118,7 +118,7 @@ async def test_cross_day_chronicle_and_inside_joke_recall(tmp_path: Path) -> Non
     """验收项 1：Day 2 慢脑提取专属共同梗“黑牦牛”与高反记录 -> 跨天结算编年史 -> Day 4 精准跨天召回与微标点亮。"""
     db_file = tmp_path / "cross_day.db"
     trip_id = "trip_cross_day"
-    ensure_agent_v2_schema(db_file, trip_id)
+    ensure_trip(db_file, trip_id)
 
     cfg = Settings()
     bb = WorldStateBlackboard(trip_id=trip_id, trip_day=2, current_section="康定-新都桥", altitude_m=4298.0)
@@ -164,7 +164,7 @@ def test_l0_spoken_progress_alignment_on_barge_in(tmp_path: Path) -> None:
     """验收项 3：播完第 1 句、第 2 句刚出声时被打断 -> L0 记忆严格截断至第 1 句并标记打断态。"""
     db_file = tmp_path / "align.db"
     trip_id = "trip_align"
-    ensure_agent_v2_schema(db_file, trip_id)
+    ensure_trip(db_file, trip_id)
     wm = WorkingMemory(db_file, trip_id)
 
     wm.append_user_turn("跟我讲讲前面怒江七十二拐", trip_day=5)
@@ -193,7 +193,7 @@ async def test_hairpin_high_cognitive_load_gatekeeper_and_backoff(tmp_path: Path
     """验收项 4：怒江 72 拐连续发卡弯触发 high 驾驶负荷 -> 压制 P2、挂起 P1 待出弯释放、放行 P0，并校验 P2 指数退避。"""
     db_file = tmp_path / "gate.db"
     trip_id = "trip_gate"
-    ensure_agent_v2_schema(db_file, trip_id)
+    ensure_trip(db_file, trip_id)
 
     cfg = Settings()
     repo = RoadbookRepository(cfg.db_path)
@@ -325,7 +325,7 @@ async def test_live_local_qwen35_multimodal_fast_brain(tmp_path: Path) -> None:
 
     db_file = tmp_path / "live_llm.db"
     trip_id = "trip_live_llm"
-    ensure_agent_v2_schema(db_file, trip_id)
+    ensure_trip(db_file, trip_id)
 
     cfg = Settings()
     repo = RoadbookRepository(cfg.db_path)
@@ -465,7 +465,7 @@ async def test_ai_cockpit_tool_calling_avatar_voice_personality(tmp_path: Path) 
     # 2. 若本机 Ollama Qwen3.5 在线，实测自然语言触发原生流式 Function Calling
     db_file = tmp_path / "tool_llm.db"
     trip_id = "trip_tool_llm"
-    ensure_agent_v2_schema(db_file, trip_id)
+    ensure_trip(db_file, trip_id)
     cfg = Settings()
     repo = RoadbookRepository(cfg.db_path)
     recall = MemoryRecallEngine(db_file, trip_id)

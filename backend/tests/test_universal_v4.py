@@ -23,7 +23,7 @@ from app.blackboard import WorldStateBlackboard
 from app.brain import AttentionGatekeeper, LLMRouterManager, ManeuverAndVisionScout, build_system_prompt
 from app.config import Settings
 from app.main import app, orchestrator
-from app.memory import CapsuleService, MemoryRecallEngine, TimelineService, WorkingMemory, ensure_agent_v2_schema
+from app.memory import CapsuleService, MemoryRecallEngine, TimelineService, WorkingMemory, ensure_trip
 from app.roadbook import (
     BlackboxArchiver,
     ExpenseAndRangeService,
@@ -116,7 +116,7 @@ async def test_pillar1_and_2_dynamic_itinerary_and_custom_persona_guide_rag(tmp_
     trips_dir = tmp_path / "trips"
     tm = TripManager(db_file, trips_dir)
     tid = "trip_custom_west"
-    ensure_agent_v2_schema(db_file, tid)
+    ensure_trip(db_file, tid)
 
     # 模拟车主途中口头说：“接下来不去理塘了，改去新都桥、塔公草原、丹巴，终点改到四姑娘山！”
     prof = await tm.apply_dynamic_itinerary(
@@ -193,7 +193,7 @@ async def test_pillar3_adaptive_high_density_gps_and_timelapse_archiver(tmp_path
     db_file = tmp_path / "v4_blackbox.db"
     ssd_dir = tmp_path / "external_ssd_archive"
     tid = "trip_blackbox"
-    ensure_agent_v2_schema(db_file, tid)
+    ensure_trip(db_file, tid)
 
     arch = BlackboxArchiver(db_file, tmp_path / "default_trips")
 
@@ -288,7 +288,7 @@ async def test_pillar4_timeline_merge_recall_capsule_edit_and_zip_download(tmp_p
     db_file = tmp_path / "v4_timeline.db"
     trips_dir = tmp_path / "trips"
     tid = "trip_tl"
-    ensure_agent_v2_schema(db_file, tid)
+    ensure_trip(db_file, tid)
 
     wm = WorkingMemory(db_file, tid)
     tl = TimelineService(db_file, tid)
@@ -416,7 +416,7 @@ async def test_pillar5_task5_vision_scout_maneuvers_and_custom_triggers(tmp_path
     db_file = tmp_path / "v4_scout.db"
     trips_dir = tmp_path / "trips"
     tid = "trip_scout"
-    ensure_agent_v2_schema(db_file, tid)
+    ensure_trip(db_file, tid)
 
     cfg = Settings()
     router = LLMRouterManager(cfg, store_path=tmp_path / "llm_routing.json")

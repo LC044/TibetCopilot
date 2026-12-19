@@ -27,7 +27,7 @@ from typing import Any
 import httpx
 from PIL import Image, ImageChops, ImageStat
 
-from ..memory.schema_v2 import connect_memory_db, ensure_agent_v2_schema
+from ..memory.trip_state import connect_memory_db, ensure_trip
 from ..sensors.camera_service import build_gps_exif_bytes
 from .china_geo_catalog import (
     CorridorPrefetchService,
@@ -478,16 +478,16 @@ class TripManager:
                 data = json.loads(self._active_pointer_path.read_text(encoding="utf-8"))
                 tid = str(data.get("active_trip_id") or "").strip()
                 if tid:
-                    ensure_agent_v2_schema(self.db_path, tid)
+                    ensure_trip(self.db_path, tid)
                     return tid
         except Exception:
             pass
-        ensure_agent_v2_schema(self.db_path, default_trip_id)
+        ensure_trip(self.db_path, default_trip_id)
         return default_trip_id
 
     def set_active_trip_id(self, trip_id: str) -> str:
         clean_id = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]", "_", trip_id.strip()) or "202701_xian_lhasa_g318"
-        ensure_agent_v2_schema(self.db_path, clean_id)
+        ensure_trip(self.db_path, clean_id)
         self._active_pointer_path.parent.mkdir(parents=True, exist_ok=True)
         self._active_pointer_path.write_text(
             json.dumps({"active_trip_id": clean_id, "switched_at": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False, indent=2),
@@ -496,7 +496,7 @@ class TripManager:
         return clean_id
 
     def list_trips(self) -> list[dict[str, Any]]:
-        ensure_agent_v2_schema(self.db_path)
+        ensure_trip(self.db_path)
         with connect_memory_db(self.db_path) as conn:
             rows = conn.execute(
                 """
@@ -542,7 +542,7 @@ class TripManager:
     ) -> dict[str, Any]:
         date_tag = time.strftime("%Y%m%d")
         new_tid = f"trip_{date_tag}_{uuid.uuid4().hex[:6]}"
-        ensure_agent_v2_schema(self.db_path, new_tid)
+        ensure_trip(self.db_path, new_tid)
         dep_date = (started_date or time.strftime("%Y-%m-%d")).strip()
         # 自由巡航模式：无固定目的地、不生成规划路线与里程碑，纯靠实时 GPS 自由驾驶
         if route_mode == "cruise" or template_id == "cruise":
@@ -599,7 +599,7 @@ class TripManager:
         return self.get_trip_profile(new_tid)
 
     def get_trip_profile(self, trip_id: str) -> dict[str, Any]:
-        ensure_agent_v2_schema(self.db_path, trip_id)
+        ensure_trip(self.db_path, trip_id)
         with connect_memory_db(self.db_path) as conn:
             row = conn.execute("SELECT * FROM trip_meta WHERE trip_id = ?", (trip_id,)).fetchone()
             custom_ms = conn.execute(
@@ -1009,7 +1009,7 @@ class TripManager:
         调用高德驾车路径规划 `v3/direction/driving` 获取真实公路几何弯道 Polyline、精确公里数与预计车程 ETA，
         经 GCJ-02 -> WGS-84 纠偏降采样后持久化缓存至 SQLite `route_geometries`（断网后仍 100% 本地渲染真实公路线！）。
         """
-        ensure_agent_v2_schema(self.db_path, trip_id)
+        ensure_trip(self.db_path, trip_id)
         prof = self.get_trip_profile(trip_id)
         if nodes is None:
             if prof["route_mode"] == "cruise":

@@ -29,7 +29,7 @@ from app.brain.vision_scout import (
 )
 from app.config import Settings
 from app.main import app
-from app.memory import MemoryRecallEngine, TimelineService, ensure_agent_v2_schema
+from app.memory import MemoryRecallEngine, TimelineService, ensure_trip
 from app.roadbook import RoadbookRepository
 from app.sensors.camera_rig import CameraRigService
 
@@ -131,7 +131,7 @@ async def test_tunnel_exit_reveal_fog_wakeup_and_unified_backoff(tmp_path: Path)
     db_file = tmp_path / "proactive_calib.db"
     trips_dir = tmp_path / "trips"
     tid = "trip_calib"
-    ensure_agent_v2_schema(db_file, tid)
+    ensure_trip(db_file, tid)
 
     cfg = Settings()
     router = LLMRouterManager(cfg, store_path=tmp_path / "routing.json")

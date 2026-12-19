@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .schema_v2 import connect_memory_db
+from .trip_state import connect_memory_db
 
 
 @dataclass

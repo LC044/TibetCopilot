@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..roadbook.china_geo_catalog import expand_roadtrip_query_terms, score_text_bm25_hybrid
-from .schema_v2 import connect_memory_db
+from .trip_state import connect_memory_db
 
 
 class MemoryRecallEngine:

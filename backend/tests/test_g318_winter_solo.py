@@ -18,9 +18,9 @@ from fastapi.testclient import TestClient
 from app.blackboard import WorldStateBlackboard
 from app.brain import AttentionGatekeeper
 from app.brain.fast_brain import should_mount_cockpit_tools
-from app.config import ROOT_DIR, Settings, settings
+from app.config import Settings, settings
 from app.main import app, orchestrator
-from app.memory import MemoryRecallEngine, TimelineService, ensure_agent_v2_schema
+from app.memory import MemoryRecallEngine, TimelineService, ensure_trip
 from app.roadbook import (
     BlackboxArchiver,
     RoadbookRepository,
@@ -55,7 +55,6 @@ def test_january_g318_longitude_solar_precision() -> None:
 def test_mangkang_dongdashan_night_pass_guard_and_rumei_retreat() -> None:
     """验收 2 & 3：芒康-如美-觉巴山-东达山(5130m) 上午充裕 vs 傍晚禁夜翻推荐住如美镇(2640m)，以及理塘推进巴塘富氧建议。"""
     repo = RoadbookRepository(settings.db_path)
-    repo.sync_g318_winter_seed_if_outdated(ROOT_DIR)
 
     # 场景 A：上午 10:20 从芒康 (29.6865, 98.5960) 出发 -> 天光充裕，可从容连翻拉乌/觉巴/东达山抵左贡
     morning_ctx = repo.get_route_context(29.6865, 98.5960, 3875, now_hhmm="10:20", date_obj=JAN_18)
@@ -86,10 +85,9 @@ def test_mangkang_dongdashan_night_pass_guard_and_rumei_retreat() -> None:
 async def test_gatekeeper_night_pass_p1_true_golden_hour_and_town_meal(tmp_path: Path) -> None:
     """验收 4：Gatekeeper 傍晚 P1 禁夜翻语音护航（急弯高负荷自动挂起、出弯释放）、真实黄金时刻与 G318 `town` 饭点提醒。"""
     repo = RoadbookRepository(settings.db_path)
-    repo.sync_g318_winter_seed_if_outdated(ROOT_DIR)
 
     temp_db = tmp_path / "gk_solo.db"
-    ensure_agent_v2_schema(temp_db, "202701_xian_lhasa_g318")
+    ensure_trip(temp_db, "202701_xian_lhasa_g318")
     cfg = Settings(db_path=settings.db_path, trips_dir=tmp_path / "trips")
     recall = MemoryRecallEngine(temp_db, "202701_xian_lhasa_g318")
     tl = TimelineService(temp_db, "202701_xian_lhasa_g318")
@@ -160,7 +158,6 @@ async def test_gatekeeper_night_pass_p1_true_golden_hour_and_town_meal(tmp_path:
 async def test_nujiang_bridge_and_checkpoint_timelapse_auto_shield_and_tool(tmp_path: Path) -> None:
     """验收 5：怒江大桥军事禁拍区 & 竹巴龙入藏检查站自动挂起黑匣子延时抓拍 + 语音查询天光工具精准返回。"""
     repo = RoadbookRepository(settings.db_path)
-    repo.sync_g318_winter_seed_if_outdated(ROOT_DIR)
 
     # 1) 怒江大桥 (30.0886, 97.1082) 与 竹巴龙检查站 (29.7668, 99.0076) 均须识别为 no_photo_zone=True
     nujiang_ctx = repo.get_route_context(30.0886, 97.1082, 2730, date_obj=JAN_18)
@@ -173,7 +170,7 @@ async def test_nujiang_bridge_and_checkpoint_timelapse_auto_shield_and_tool(tmp_
 
     # 2) BlackboxArchiver 在 no_photo_zone=True 时 100% 静默停拍，驶离后自动恢复
     db_file = tmp_path / "shield.db"
-    ensure_agent_v2_schema(db_file, "t_shield")
+    ensure_trip(db_file, "t_shield")
     arch = BlackboxArchiver(db_file, tmp_path / "archive")
     rig = CameraRigService(trips_dir=tmp_path / "cam", slot_mapping={"front": "mock"}, enable_hybrid_uvc=False)
 

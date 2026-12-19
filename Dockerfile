@@ -47,11 +47,9 @@ WORKDIR /app
 COPY backend/pyproject.toml backend/uv.lock /app/backend/
 RUN cd /app/backend && uv sync --frozen --no-dev --extra hardware --no-install-project
 
-# 2. Copy backend application, helper scripts, schema seed, and compiled offline frontend
+# 2. Copy backend (including SQLite migrations), helper scripts, and compiled offline frontend
 COPY backend/app /app/backend/app
 COPY scripts /app/scripts
-COPY data/schema.sql /app/seed/schema.sql
-COPY data/schema.sql /app/data/schema.sql
 COPY .env.example /app/.env.example
 COPY docker/entrypoint.sh /app/docker/entrypoint.sh
 COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist

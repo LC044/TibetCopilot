@@ -38,6 +38,7 @@ frontend/node_modules/
 frontend/dist/
 
 # Runtime SQLite DBs, user trip archives, TLS certs & heavy local model weights
+data/backups/
 data/trips/*
 !data/trips/.gitkeep
 data/certs/*

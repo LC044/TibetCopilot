@@ -11,13 +11,13 @@ from app.brain.gatekeeper import AttentionGatekeeper, ProactiveCandidate
 from app.brain.playback import Playback
 from app.config import settings
 from app.main import CopilotOrchestrator
-from app.memory import TimelineService, ensure_agent_v2_schema
+from app.memory import TimelineService, ensure_trip
 
 
 @pytest.fixture
 def drive(tmp_path):
     db = tmp_path / "buddy.db"
-    ensure_agent_v2_schema(db, "A")
+    ensure_trip(db, "A")
     bb = WorldStateBlackboard(
         trip_id="A",
         trip_day=1,

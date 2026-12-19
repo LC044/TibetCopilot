@@ -37,7 +37,7 @@ from app.brain.llm_router import LLMRouterManager  # noqa: E402
 from app.brain.persona import build_system_prompt, extract_emotion_and_clean  # noqa: E402
 from app.brain.vision_scout import ManeuverAndVisionScout, compute_frame_diff_ratio  # noqa: E402
 from app.config import Settings  # noqa: E402
-from app.memory import MemoryRecallEngine, TimelineService, ensure_agent_v2_schema  # noqa: E402
+from app.memory import MemoryRecallEngine, TimelineService, ensure_trip  # noqa: E402
 from app.roadbook import RoadbookRepository  # noqa: E402
 from app.sensors.camera_rig import CameraRigService, _find_ffmpeg_bin  # noqa: E402
 
@@ -202,7 +202,7 @@ async def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
         db_path = tmp_dir / "eval_roadbook.db"
         trips_dir = tmp_dir / "trips"
         tid = "eval_g318_solo"
-        ensure_agent_v2_schema(db_path, tid)
+        ensure_trip(db_path, tid)
 
         cfg = Settings(ollama_model=args.model)
         router = LLMRouterManager(cfg, store_path=tmp_dir / "routing.json")

@@ -141,6 +141,16 @@ docker exec -it tibet-copilot bash /app/scripts/setup_local_models.sh
 - 桌面浏览器访问：`http://<NAS局域网IP>:8000`
 - 副驾平板无线全功能访问（支持浏览器免提麦克风与内置北斗 GPS）：`https://<NAS局域网IP>:8443/?autogps=1`
 
+### SQLite 数据库与升级
+
+本地和 Docker 都使用 `data/roadtrip.db`。首次启动创建空白旅程库并载入内置路书。旧版数据库仍保留在原处，新版不会导入旧库，直接将旧库改名也无法升级。
+
+后续更新镜像时保留 `./data:/app/data` 挂载，运行 `docker compose pull` 和 `docker compose up -d`。后端在开始服务前自动迁移。也可从项目根目录运行 `python scripts/migrate_database.py` 单独升级，或用 `--db 路径` 指定测试库。
+
+升级已有版本前，程序将 SQLite 快照写入 `data/backups/`，需预留备份空间。备份失败时停止升级。迁移失败时整批回滚并停止启动。备份只含数据库，照片和旅程文件请另行备份。恢复时先停止所有访问数据库的进程，移走当前库及同名的 `-wal`、`-shm` 文件，再将快照复制为 `roadtrip.db`，使用匹配版本的程序启动。
+
+开发时在 [迁移目录](backend/app/migrations/) 追加连续编号的 UTF-8 SQL 文件，例如 `0003_trip_labels.sql`。已发布文件的名称和内容必须保持不变。迁移器用 `PRAGMA user_version` 和 `schema_migrations` 校验版本、文件名和 SHA-256，拒绝降级、缺号和历史变更。脚本只写结构和数据变更，事务由迁移器统一管理。
+
 ---
 
 ## 运行自动化测试
@@ -188,7 +198,7 @@ TibetCopilot/
 │       ├── components/     # 数字人舞台、右侧四模式视图、离线矢量足迹地图、全屏全景看板、三标签设置抽屉
 │       └── composables/    # WebRTC AEC3 口型同步总线、两段式压音防回声 VAD、平板 GPS 与常亮锁
 ├── docs/                   # V4 系统架构书、需求规格书与通用无损装车部署指南
-├── scripts/                # 内置路书构建、本地离线模型一键拉取与硬件自检脚本
+├── scripts/                # 数据库迁移、本地离线模型一键拉取与硬件自检脚本
 ├── .env.example            # 通用多任务模型路由与车载外设环境变量模板
 └── start_copilot.ps1       # 一键初始化数据库、按需编译前端并启动 HTTP/HTTPS 双协议服务
 ```

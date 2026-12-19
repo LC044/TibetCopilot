@@ -8,6 +8,8 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .database import DEFAULT_DB
+
 ROOT_DIR = Path(__file__).resolve().parents[2]
 
 
@@ -135,7 +137,7 @@ class Settings(BaseSettings):
 
     @property
     def db_path(self) -> Path:
-        return ROOT_DIR / "data" / "g318_roadbook.db"
+        return DEFAULT_DB
 
     @property
     def trips_dir(self) -> Path:

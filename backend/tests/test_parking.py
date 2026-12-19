@@ -10,7 +10,7 @@ from app.brain.companion import TripCompanion
 from app.brain.gatekeeper import AttentionGatekeeper
 from app.brain.parking import ParkingStateManager, infer_place
 from app.config import settings
-from app.memory import TimelineService, ensure_agent_v2_schema
+from app.memory import TimelineService, ensure_trip
 from app.roadbook.trip_manager import BlackboxArchiver
 from app.sensors.gps_service import GPSService
 
@@ -18,7 +18,7 @@ from app.sensors.gps_service import GPSService
 @pytest.fixture
 def drive(tmp_path):
     db = tmp_path / "stops.db"
-    ensure_agent_v2_schema(db, "trip")
+    ensure_trip(db, "trip")
     bb = WorldStateBlackboard(
         trip_id="trip",
         trip_day=1,

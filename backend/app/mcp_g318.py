@@ -13,11 +13,14 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from .config import settings
-from .memory import MemoryRecallEngine, ensure_agent_v2_schema
+from .database import migrate_database
+from .memory import MemoryRecallEngine, ensure_trip
 from .roadbook import RoadbookRepository
 
 
 def create_g318_mcp_server(orchestrator: Any | None = None) -> MCPServer:
+    if orchestrator is None:
+        migrate_database(settings.db_path)
     mcp = MCPServer(
         "tibet-g318-travel-companion",
         instructions="冬季西安自驾川藏南线(G318)至拉萨车载旅游陪伴专属 MCP 工具集（离线SQLite路书 + 高德实时气象/POI + 跨天旅途记忆 + 座舱数字人操控）。",
@@ -81,7 +84,7 @@ def create_g318_mcp_server(orchestrator: Any | None = None) -> MCPServer:
         if orchestrator is not None:
             recall = orchestrator.recall
         else:
-            ensure_agent_v2_schema(settings.db_path, settings.trip_id)
+            ensure_trip(settings.db_path, settings.trip_id)
             recall = MemoryRecallEngine(settings.db_path, settings.trip_id)
         recall.upsert_companion_memory(category=category, mem_key=mem_key, content=content, origin_day=day)
         return {"ok": True, "remembered": content}

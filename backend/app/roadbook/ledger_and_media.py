@@ -22,7 +22,7 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-from ..memory.schema_v2 import connect_memory_db, ensure_agent_v2_schema
+from ..memory.trip_state import connect_memory_db, ensure_trip
 from ..memory.timeline_service import _make_thumb_data_url
 from ..sensors.camera_service import build_gps_exif_bytes
 from .repository import haversine_km
@@ -107,7 +107,7 @@ class ExpenseAndRangeService:
         current_driven_km: float | None = None,
         full_range_km: float | None = None,
     ) -> dict[str, Any]:
-        ensure_agent_v2_schema(self.db_path, trip_id)
+        ensure_trip(self.db_path, trip_id)
         kin_km, kin_climb_m = self.compute_trip_kinematics(trip_id)
         driven = float(current_driven_km) if current_driven_km is not None else kin_km
         rem = max(0.0, round(float(remaining_range_km or 0.0), 1))
@@ -147,7 +147,7 @@ class ExpenseAndRangeService:
         remaining_range_km: float | None = None,
         current_driven_km: float | None = None,
     ) -> dict[str, Any]:
-        ensure_agent_v2_schema(self.db_path, trip_id)
+        ensure_trip(self.db_path, trip_id)
         driven = float(current_driven_km) if current_driven_km is not None else self.compute_trip_driven_km(trip_id)
         cat = normalize_expense_category(category, f"{title} {note}")
         amt = max(0.0, round(float(amount_cny or 0.0), 2))
@@ -226,7 +226,7 @@ class ExpenseAndRangeService:
         next_supply_km: float | None = None,
         next_supply_name: str = "",
     ) -> dict[str, Any]:
-        ensure_agent_v2_schema(self.db_path, trip_id)
+        ensure_trip(self.db_path, trip_id)
         kin_km, kin_climb_m = self.compute_trip_kinematics(trip_id)
         driven = float(current_driven_km) if current_driven_km is not None else kin_km
 
@@ -454,7 +454,7 @@ class TimelapseReelAndImportService:
         return self.default_trips_dir
 
     def list_videos(self, trip_id: str) -> list[dict[str, Any]]:
-        ensure_agent_v2_schema(self.db_path, trip_id)
+        ensure_trip(self.db_path, trip_id)
         with connect_memory_db(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT * FROM timelapse_videos WHERE trip_id = ? ORDER BY id DESC LIMIT 20",
@@ -752,7 +752,7 @@ class TimelapseReelAndImportService:
         fallback_place: str = "自驾沿线",
     ) -> dict[str, Any]:
         """合成带 HUD 遥测水印的 H.264 MP4 行车延时视频并写入 `timelapse_videos`。"""
-        ensure_agent_v2_schema(self.db_path, trip_id)
+        ensure_trip(self.db_path, trip_id)
         source_frames = self._collect_source_frames(trip_id, trip_day)
 
         # 若刚发车或刚重置尚无底片，自动用当前相机组连抓 3 帧生成首支延时短片，确保零阻塞即点即出片
@@ -868,7 +868,7 @@ class TimelapseReelAndImportService:
         - 若无 EXIF GPS（如微单 / 大疆 Action 未连手机），自动按拍摄时刻检索黑匣子 `telemetry_logs` 最近轨迹点反填经纬度与海拔！
         - 自动归档至本地目录、写入带 GPS EXIF 的标准图、生成手账胶囊并按真实拍摄时刻插入 `timeline_events`。
         """
-        ensure_agent_v2_schema(self.db_path, trip_id)
+        ensure_trip(self.db_path, trip_id)
         root = self._resolve_root(archive_dir_override)
         imported_items: list[dict[str, Any]] = []
 

@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from ..memory.schema_v2 import connect_memory_db, ensure_agent_v2_schema
+from ..memory.trip_state import connect_memory_db, ensure_trip
 
 # (lat, lng, altitude_m) - WGS-84 坐标与典型海拔（米）
 NATIONWIDE_CHINA_GEO_DICT: dict[str, tuple[float, float, int]] = {
@@ -497,7 +497,7 @@ class CorridorPrefetchService:
         self.db_path = db_path
 
     def count_cached_pois(self, trip_id: str) -> dict[str, Any]:
-        ensure_agent_v2_schema(self.db_path, trip_id)
+        ensure_trip(self.db_path, trip_id)
         with connect_memory_db(self.db_path) as conn:
             rows = conn.execute(
                 """
@@ -532,7 +532,7 @@ class CorridorPrefetchService:
         corridor_half_width_km: float = 42.0,
     ) -> int:
         """纯本地零网络沿途城镇补给底座构建：提取路线 42km 走廊内的全国市县节点生成加油/充电/医院离线锚点。"""
-        ensure_agent_v2_schema(self.db_path, trip_id)
+        ensure_trip(self.db_path, trip_id)
         poly = polyline if len(polyline) >= 2 else [[float(n["lat"]), float(n["lng"])] for n in route_nodes if n.get("lat")]
         if not poly:
             return 0

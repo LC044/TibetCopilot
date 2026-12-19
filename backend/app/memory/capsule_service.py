@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .schema_v2 import connect_memory_db
+from .trip_state import connect_memory_db
 
 JOURNAL_PREFIX_RE = re.compile(
     r"^(小豆[，,、\s]*)?(帮我|给我|顺便)?(记一下|记一句|记录一下|记条随笔|随手记|留个言|打个卡)[：:，,\s]*",

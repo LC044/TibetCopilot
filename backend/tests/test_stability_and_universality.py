@@ -24,7 +24,7 @@ from app.audio import LocalASRVADService
 from app.brain.fast_brain import FastBrain, should_mount_cockpit_tools
 from app.config import Settings
 from app.main import app
-from app.memory import MemoryRecallEngine, TimelineService, connect_memory_db, ensure_agent_v2_schema
+from app.memory import MemoryRecallEngine, TimelineService, connect_memory_db, ensure_trip
 from app.roadbook import (
     BlackboxArchiver,
     ExpenseAndRangeService,
@@ -37,7 +37,7 @@ from app.sensors import CameraRigService, GPSService
 def test_sqlite_wal_busy_timeout_and_altitude_climb_isolation(tmp_path: Path) -> None:
     """验收 1：验证统一开启 WAL 与 busy_timeout，且 30 分钟海拔爬升严格隔离不同旅程与仿真/真 GPS。"""
     db_file = tmp_path / "wal_check.db"
-    ensure_agent_v2_schema(db_file, "trip_real")
+    ensure_trip(db_file, "trip_real")
 
     with connect_memory_db(db_file) as conn:
         mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
@@ -67,7 +67,7 @@ def test_sqlite_wal_busy_timeout_and_altitude_climb_isolation(tmp_path: Path) ->
 async def test_multi_source_network_probe_anti_flap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """验收 2：单域名抖动不误降级，全网偶发丢包先缓冲 L2，连续 2 次全灭才锁定 L3。"""
     db_file = tmp_path / "probe.db"
-    ensure_agent_v2_schema(db_file)
+    ensure_trip(db_file)
     cfg = Settings(db_path=db_file, trips_dir=tmp_path / "trips")
     repo = RoadbookRepository(db_file)
     recall = MemoryRecallEngine(db_file, "t1")
@@ -112,7 +112,7 @@ async def test_blackbox_dark_frame_filter_multi_slot_and_disk_quota_guard(tmp_pa
     db_file = tmp_path / "bb_quota.db"
     arch_dir = tmp_path / "archive"
     tid = "trip_quota"
-    ensure_agent_v2_schema(db_file, tid)
+    ensure_trip(db_file, tid)
 
     arch = BlackboxArchiver(db_file, arch_dir)
     tl = TimelineService(db_file, tid)
@@ -167,7 +167,7 @@ def test_elevation_climb_range_penalty(tmp_path: Path) -> None:
     """验收 4：连续爬升 1000m 叠加 +22km 高原重力势能续航折损。"""
     db_file = tmp_path / "climb_range.db"
     tid = "trip_climb"
-    ensure_agent_v2_schema(db_file, tid)
+    ensure_trip(db_file, tid)
     arch = BlackboxArchiver(db_file, tmp_path / "trips")
     ledger = ExpenseAndRangeService(db_file)
 
@@ -218,7 +218,7 @@ async def test_nationwide_templates_corridor_prefetch_loop_antijump_and_offroute
 
     # 2) 起终点同城大环线（西宁 -> 青海湖 -> 敦煌 -> 张掖 -> 西宁）防跳点测试
     tid_loop = "trip_xining_loop"
-    ensure_agent_v2_schema(db_file, tid_loop)
+    ensure_trip(db_file, tid_loop)
     prof_loop = await tm.apply_dynamic_itinerary(
         trip_id=tid_loop,
         mode="replace_route",
@@ -282,7 +282,7 @@ def test_colloquial_synonym_rag_tool_fallback_and_multispeaker_voiceprint(tmp_pa
     db_file = tmp_path / "rag_vp.db"
     tm = TripManager(db_file, tmp_path / "trips")
     tid = "trip_synonym"
-    ensure_agent_v2_schema(db_file, tid)
+    ensure_trip(db_file, tid)
 
     guide_doc = (
         "# 青甘环线手册\n\n"

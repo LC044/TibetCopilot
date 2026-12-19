@@ -34,7 +34,6 @@ docs/
 
 # ==============================================================================
 # 4. Runtime SQLite Databases & User Trip Media / Journals / Voice Clips
-#    (Clean G318 roadbook DB is auto-built on startup from data/schema.sql + scripts/build_g318_roadbook.py)
 # ==============================================================================
 data/trips/*
 !data/trips/.gitkeep

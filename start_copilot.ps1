@@ -6,11 +6,6 @@
 $ErrorActionPreference = "Stop"
 $RootDir = $PSScriptRoot
 
-if (-not (Test-Path (Join-Path $RootDir "data\g318_roadbook.db"))) {
-    Write-Host "[初始化] 构建 G5 + G318 川藏南线离线路书数据库..." -ForegroundColor Cyan
-    uv run --project (Join-Path $RootDir "backend") python (Join-Path $RootDir "scripts\build_g318_roadbook.py")
-}
-
 $DistIndex = Join-Path $RootDir "frontend\dist\index.html"
 $NeedBuild = -not (Test-Path $DistIndex)
 if (-not $NeedBuild) {

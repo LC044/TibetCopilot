@@ -19,7 +19,7 @@ from typing import Any
 
 from PIL import Image
 
-from .schema_v2 import connect_memory_db
+from .trip_state import connect_memory_db
 
 TRIVIAL_UTTERANCES = {
     "嗯",
